@@ -40,12 +40,35 @@ import {
             <span class="hint"> · v{{ status()!.reported_agent_version }}</span>
           }
         </p>
+        @if (status()!.agent_online) {
+          <p class="hint" data-testid="print-reachability">
+            @if (status()!.printers_reachable === true) {
+              {{ 'SETTINGS.PRINTING_PRINTERS_REACHABLE' | translate }}
+            } @else if (status()!.printers_reachable === false) {
+              {{ 'SETTINGS.PRINTING_PRINTERS_UNREACHABLE' | translate }}
+            } @else {
+              {{ 'SETTINGS.PRINTING_PRINTERS_UNKNOWN' | translate }}
+            }
+          </p>
+          <p class="hint" data-testid="print-reachability-hint">
+            {{ 'SETTINGS.PRINTING_TCP_NOT_PRINT_READY' | translate }}
+          </p>
+        }
       }
 
-      @if (status()!.agent_online && status()!.printers_reachable === false) {
-        <p class="hint warn" data-testid="print-printers-unreachable">
-          {{ 'SETTINGS.PRINTING_PRINTERS_UNREACHABLE' | translate }}
+      @if (status()?.agent_online) {
+        @if (status()!.raster; as raster) {
+        <p class="hint" [class.warn]="!raster.raqm_available || !raster.devanagari_font_available"
+           data-testid="print-raster-caps">
+          @if (raster.raqm_available && raster.devanagari_font_available) {
+            {{ 'SETTINGS.PRINTING_RASTER_OK' | translate }}
+          } @else if (!raster.raqm_available) {
+            {{ 'SETTINGS.PRINTING_RASTER_NO_RAQM' | translate }}
+          } @else {
+            {{ 'SETTINGS.PRINTING_RASTER_NO_FONT' | translate }}
+          }
         </p>
+        }
       }
 
       @if (status()?.update_available) {
@@ -236,7 +259,9 @@ import {
                           @if (p.source) {
                             · {{ p.source }}
                           }
-                          @if (p.reachable === true) {
+                          @if (p.reachable === null || p.reachable === undefined) {
+                        <span class="hint">· {{ 'SETTINGS.PRINTING_UNKNOWN' | translate }}</span>
+                      } @else if (p.reachable === true) {
                             <span class="online">· {{ 'SETTINGS.PRINTING_ONLINE' | translate }}</span>
                           } @else if (p.reachable === false) {
                             <span class="offline">· {{ 'SETTINGS.PRINTING_OFFLINE' | translate }}</span>
@@ -336,6 +361,36 @@ import {
       } @else {
         <p class="hint" data-testid="print-failed-jobs-empty">
           {{ 'SETTINGS.PRINTING_QUEUE_FAILED_EMPTY' | translate }}
+        </p>
+      }
+
+      <h3>{{ 'SETTINGS.PRINTING_STALE_TITLE' | translate }}</h3>
+      <p class="hint warn" data-testid="print-stale-hint">
+        {{ 'SETTINGS.PRINTING_STALE_HINT' | translate }}
+      </p>
+      @if (status()?.stale_claimed_jobs?.length) {
+        <ul class="job-list" data-testid="print-stale-jobs">
+          @for (j of status()!.stale_claimed_jobs!; track j.id) {
+            <li class="job-row">
+              <span class="job-meta">
+                #{{ j.id }} · {{ j.printer_role }} ·
+                {{ j.claimed_at | date: 'medium' }}
+              </span>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                [disabled]="cancelling() !== null"
+                (click)="cancel(j)"
+                [attr.data-testid]="'print-cancel-' + j.id"
+              >
+                {{ 'SETTINGS.PRINTING_CANCEL' | translate }}
+              </button>
+            </li>
+          }
+        </ul>
+      } @else {
+        <p class="hint" data-testid="print-stale-jobs-empty">
+          {{ 'SETTINGS.PRINTING_STALE_EMPTY' | translate }}
         </p>
       }
 
@@ -540,6 +595,7 @@ export class PrintSettingsComponent implements OnInit {
   readonly protocolSaved = signal(false);
   readonly testing = signal<'kitchen' | 'bar' | 'receipt' | null>(null);
   readonly retrying = signal<number | null>(null);
+  readonly cancelling = signal<number | null>(null);
   readonly testMessage = signal<string | null>(null);
 
   deviceId = '';
@@ -697,8 +753,26 @@ export class PrintSettingsComponent implements OnInit {
     });
   }
 
-  testPrint(role: 'kitchen' | 'bar' | 'receipt'): void {
-    this.testing.set(role);
+  cancel(job: PrintJob): void {
+    this.cancelling.set(job.id);
+    this.error.set(null);
+    this.api.cancelPrintJob(job.id).subscribe({
+      next: (res) => {
+        this.status.set(res.bridge);
+        this.cancelling.set(null);
+        this.testMessage.set(
+          `Job #${res.job.id} → ${res.job.printer_role} (${res.job.status})`
+        );
+        setTimeout(() => this.testMessage.set(null), 4000);
+      },
+      error: (err) => {
+        this.cancelling.set(null);
+        this.error.set(err?.error?.detail ?? 'Cancel failed');
+      },
+    });
+  }
+
+  testPrint(role: 'kitchen' | 'bar' | 'receipt'): void {    this.testing.set(role);
     this.testMessage.set(null);
     this.error.set(null);
     this.api.createTestPrintJob(role).subscribe({

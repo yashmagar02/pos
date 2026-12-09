@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import HTTPException
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from . import models
@@ -15,6 +17,9 @@ from .print_agent_version import agent_version_info
 
 # Agent considered online if heartbeat within this window.
 AGENT_ONLINE_SECONDS = 60
+# A claimed job older than this is shown to staff as stale. It is NEVER requeued
+# automatically: the printer may already have received the bytes.
+STALE_CLAIM_SECONDS = 300
 JOB_TYPES = frozenset({"kitchen", "receipt"})
 PRINTER_ROLES = frozenset({"kitchen", "bar", "receipt"})
 JOB_STATUSES = frozenset({"pending", "claimed", "done", "failed", "cancelled"})
@@ -279,7 +284,48 @@ def _sanitize_agent_report(raw: dict[str, Any] | None) -> dict[str, Any] | None:
     raster_mode = raw.get("raster_mode")
     if isinstance(raster_mode, str) and raster_mode.strip():
         out["raster_mode"] = raster_mode.strip()[:16]
+    for key in (
+        "raqm_available",
+        "raster_available",
+        "font_available",
+        "devanagari_font_available",
+    ):
+        value = raw.get(key)
+        if isinstance(value, bool):
+            out[key] = value
+    for key in ("font_path", "devanagari_font_path", "pillow_version"):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            out[key] = value.strip()[:200]
     return out
+
+
+def _raster_caps_from_report(report: dict[str, Any] | None) -> dict[str, Any]:
+    """Raster/shaping capability of the newest online agent, for Settings UI."""
+    caps: dict[str, Any] = {
+        "raqm_available": None,
+        "raster_available": None,
+        "font_available": None,
+        "devanagari_font_available": None,
+        "raster_mode": None,
+        "font_path": None,
+    }
+    if not isinstance(report, dict):
+        return caps
+    for key in (
+        "raqm_available",
+        "raster_available",
+        "font_available",
+        "devanagari_font_available",
+    ):
+        value = report.get(key)
+        if isinstance(value, bool):
+            caps[key] = value
+    for key in ("raster_mode", "font_path"):
+        value = report.get(key)
+        if isinstance(value, str) and value.strip():
+            caps[key] = value.strip()
+    return caps
 
 
 def touch_agent(
@@ -352,12 +398,33 @@ def tenant_bridge_status(session: Session, tenant_id: int) -> dict[str, Any]:
         job_to_dict(job)
         for job in list_jobs(session, tenant_id, limit=5, status="failed")
     ]
+    stale_before = _now() - timedelta(seconds=STALE_CLAIM_SECONDS)
+    stale_claimed_jobs = [
+        job_to_dict(job)
+        for job in session.exec(
+            select(models.PrintJob)
+            .where(
+                models.PrintJob.tenant_id == tenant_id,
+                models.PrintJob.status == "claimed",
+                models.PrintJob.claimed_at.is_not(None),  # type: ignore[attr-defined]
+                models.PrintJob.claimed_at < stale_before,
+            )
+            .order_by(models.PrintJob.claimed_at.asc())
+            .limit(5)
+        ).all()
+    ]
+    raster = _raster_caps_from_report(
+        online_agents[0].get("last_report") if online_agents else None
+    )
     return {
         "agent_online": len(online_agents) > 0,
         "printers_reachable": printers_reachable,
         "printers": printers,
         "job_counts": job_counts,
         "failed_jobs": failed_jobs,
+        "stale_claimed_jobs": stale_claimed_jobs,
+        "stale_claim_seconds": STALE_CLAIM_SECONDS,
+        "raster": raster,
         "online_count": len(online_agents),
         "agent_count": len(agents),
         "last_seen_at": latest.isoformat() if latest else None,
@@ -651,8 +718,8 @@ def create_job(
         role = role[:32] or _default_role(jt)
     role = role[:32]
     if order is not None:
-        # Double-click / retried request protection: one open job per order+role.
-        # A reprint after the job is done or failed is still allowed.
+        # Fast path: an open job already exists. The partial unique index
+        # uq_print_job_open_order_role is the authority under concurrency.
         existing = session.exec(
             select(models.PrintJob)
             .where(
@@ -677,7 +744,27 @@ def create_job(
         created_by_user_id=user_id,
     )
     session.add(job)
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:
+        # Lost the race to another request: return the winner instead of 500.
+        session.rollback()
+        if order is not None:
+            existing = session.exec(
+                select(models.PrintJob)
+                .where(
+                    models.PrintJob.tenant_id == tenant_id,
+                    models.PrintJob.order_id == order.id,
+                    models.PrintJob.job_type == jt,
+                    models.PrintJob.printer_role == role,
+                    models.PrintJob.status.in_(("pending", "claimed")),
+                )
+                .order_by(models.PrintJob.created_at.asc())
+                .limit(1)
+            ).first()
+            if existing is not None:
+                return existing
+        raise
     session.refresh(job)
     return job
 
@@ -772,30 +859,50 @@ def claim_pending_jobs(
     *,
     limit: int = 10,
 ) -> list[models.PrintJob]:
+    """Atomically claim pending jobs so two agents never get the same ticket.
+
+    The UPDATE ... FOR UPDATE SKIP LOCKED is the only claim path; the previous
+    select-then-update could hand one job to two agents under concurrency.
+    """
     touch_agent(session, agent)
-    rows = list(
+    capped = min(max(limit, 1), 50)
+    rows = session.exec(
+        text(
+            """
+            UPDATE print_job
+               SET status = 'claimed',
+                   claimed_by_agent_id = :agent_id,
+                   claimed_at = :now
+             WHERE id IN (
+                   SELECT id FROM print_job
+                    WHERE tenant_id = :tenant_id
+                      AND status = 'pending'
+                    ORDER BY created_at ASC
+                    LIMIT :limit
+                      FOR UPDATE SKIP LOCKED
+             )
+            RETURNING id
+            """
+        ).bindparams(
+            agent_id=agent.id,
+            now=_now(),
+            tenant_id=agent.tenant_id,
+            limit=capped,
+        )
+    ).all()
+    ids = [int(row[0]) for row in rows]
+    if not ids:
+        return []
+    claimed = list(
         session.exec(
             select(models.PrintJob)
-            .where(
-                models.PrintJob.tenant_id == agent.tenant_id,
-                models.PrintJob.status == "pending",
-            )
+            .where(models.PrintJob.id.in_(ids))
             .order_by(models.PrintJob.created_at.asc())
-            .limit(min(max(limit, 1), 50))
         ).all()
     )
-    now = _now()
-    claimed: list[models.PrintJob] = []
-    for job in rows:
-        job.status = "claimed"
-        job.claimed_by_agent_id = agent.id
-        job.claimed_at = now
-        session.add(job)
-        claimed.append(job)
-    if claimed:
-        session.commit()
-        for job in claimed:
-            session.refresh(job)
+    session.commit()
+    for job in claimed:
+        session.refresh(job)
     return claimed
 
 
@@ -813,6 +920,11 @@ def complete_job(
     job = session.get(models.PrintJob, job_id)
     if job is None or job.tenant_id != agent.tenant_id:
         raise HTTPException(status_code=404, detail="Print job not found")
+    if job.status in ("done", "failed", "cancelled"):
+        # Idempotent ack: a duplicate or late completion must not regress a
+        # terminal job (e.g. a late "failed" after the printer accepted bytes).
+        touch_agent(session, agent)
+        return job
     if job.claimed_by_agent_id not in (None, agent.id) and job.status == "claimed":
         raise HTTPException(status_code=403, detail="Job claimed by another agent")
     job.status = st
@@ -842,11 +954,59 @@ def retry_job(
             status_code=400,
             detail="Only failed or cancelled jobs can be retried",
         )
+    if job.order_id is not None:
+        conflict = session.exec(
+            select(models.PrintJob).where(
+                models.PrintJob.tenant_id == tenant_id,
+                models.PrintJob.order_id == job.order_id,
+                models.PrintJob.job_type == job.job_type,
+                models.PrintJob.printer_role == job.printer_role,
+                models.PrintJob.status.in_(("pending", "claimed")),
+                models.PrintJob.id != job.id,
+            )
+        ).first()
+        if conflict is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"An open print job (#{conflict.id}) already exists for this "
+                    "order and printer. Wait for it to finish or cancel it first."
+                ),
+            )
     job.status = "pending"
     job.error_message = None
     job.claimed_by_agent_id = None
     job.claimed_at = None
     job.completed_at = None
+    session.add(job)
+    session.commit()
+    session.refresh(job)
+    return job
+
+
+def cancel_job(
+    session: Session,
+    tenant_id: int,
+    job_id: int,
+    *,
+    reason: str | None = None,
+) -> models.PrintJob:
+    """Staff-cancelled job. Never automatic: cancel then retry is explicit.
+
+    Cancelling a stale claim may duplicate a ticket if the printer already
+    received the bytes; the UI and docs say so.
+    """
+    job = session.get(models.PrintJob, job_id)
+    if job is None or job.tenant_id != tenant_id:
+        raise HTTPException(status_code=404, detail="Print job not found")
+    if job.status not in ("pending", "claimed"):
+        raise HTTPException(
+            status_code=400,
+            detail="Only pending or claimed jobs can be cancelled",
+        )
+    job.status = "cancelled"
+    job.completed_at = _now()
+    job.error_message = (reason or "cancelled by staff")[:500]
     session.add(job)
     session.commit()
     session.refresh(job)

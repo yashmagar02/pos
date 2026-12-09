@@ -24,8 +24,11 @@ Environment:
                          print_protocol from Settings wins when set.
   PRINT_AGENT_RASTER     auto (default): rasterize text that ESC/POS cp437 cannot
                          encode (Hindi/Marathi). off: never rasterize. force: always.
-  PRINT_AGENT_FONT_PATH  TrueType font for raster mode. Defaults to Noto Sans
-                         Devanagari when installed in the container.
+                         Hindi/Marathi requires Pillow with libraqm; without it the
+                         job fails instead of printing unshaped text.
+  PRINT_AGENT_FONT_PATH  TrueType font for raster mode. Must be a Devanagari-capable
+                         font for Hindi/Marathi. The container ships Noto Sans
+                         Devanagari.
 
 Usage (from repo root):
   export PRINT_AGENT_API_BASE=http://127.0.0.1:4202/api
@@ -40,6 +43,7 @@ Docs: docs/0070-hardware-printing.md
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import socket
@@ -53,7 +57,7 @@ ESC = b"\x1b"
 GS = b"\x1d"
 
 # Keep in sync with back/app/print_agent_version.py EXPECTED_PRINT_AGENT_VERSION.
-AGENT_VERSION = "1.4.0"
+AGENT_VERSION = "1.5.0"
 
 DOCS_URL = (
     "https://github.com/satisfecho/pos/blob/development/docs/0070-hardware-printing.md"
@@ -241,36 +245,141 @@ def _non_cp437(text: str) -> bool:
         return True
 
 
-def _font_path() -> str | None:
+class RasterUnsupported(RuntimeError):
+    """Raster rendering is required but this agent cannot render it safely."""
+
+
+# Fonts known to carry Devanagari glyphs. The container installs the first one.
+_DEVANAGARI_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansDevanagari/NotoSansDevanagari-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSerifDevanagari-Regular.ttf",
+    "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
+    "/usr/share/fonts/truetype/mangal/Mangal.ttf",
+)
+_ANY_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+) + _DEVANAGARI_FONT_CANDIDATES
+# Family names (lowercase) that we accept as Devanagari-capable when an explicit
+# PRINT_AGENT_FONT_PATH is set (Pillow has no public glyph-coverage API).
+_DEVANAGARI_FAMILIES = (
+    "devanagari",
+    "nirmala ui",
+    "mangal",
+    "sahadeva",
+    "gargi",
+    "kalimati",
+)
+
+
+def _font_family(path: str) -> str:
+    try:
+        from PIL import ImageFont
+
+        family, _style = ImageFont.truetype(path, 12).getname()
+        return (family or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _devanagari_font_path() -> str | None:
+    """Only fonts we can justify as Devanagari-capable; no silent fallback."""
     explicit = _env("PRINT_AGENT_FONT_PATH")
-    candidates = [
-        explicit,
-        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    ]
+    if explicit and Path(explicit).is_file():
+        family = _font_family(explicit)
+        if any(marker in family for marker in _DEVANAGARI_FAMILIES):
+            return explicit
+        return None
+    for path in _DEVANAGARI_FONT_CANDIDATES:
+        if Path(path).is_file():
+            return path
+    return None
+
+
+def _any_font_path() -> str | None:
+    explicit = _env("PRINT_AGENT_FONT_PATH")
+    candidates = (explicit,) + _ANY_FONT_CANDIDATES if explicit else _ANY_FONT_CANDIDATES
     for path in candidates:
         if path and Path(path).is_file():
             return path
     return None
 
 
-def _load_raster_font(size: int):
+def _raster_capabilities() -> dict:
+    """What this agent can actually render; reported in every heartbeat."""
+    pillow_available = importlib.util.find_spec("PIL") is not None
+    pillow_version = ""
+    raqm_available = False
+    if pillow_available:
+        try:
+            import PIL
+            from PIL import features
+
+            pillow_version = getattr(PIL, "__version__", "")
+            raqm_available = bool(features.check("raqm"))
+        except Exception:
+            raqm_available = False
+    font_path = _any_font_path() if pillow_available else None
+    devanagari_font_path = _devanagari_font_path() if pillow_available else None
+    return {
+        "pillow_available": pillow_available,
+        "pillow_version": pillow_version,
+        "raqm_available": raqm_available,
+        "font_available": bool(font_path),
+        "font_path": font_path or "",
+        "devanagari_font_available": bool(devanagari_font_path),
+        "devanagari_font_path": devanagari_font_path or "",
+        "raster_available": bool(pillow_available and font_path),
+    }
+
+
+def check_raster_support(text: str, capabilities: dict) -> None:
+    """Fail loudly when raster is required but shaping/font support is missing."""
+    if not capabilities.get("pillow_available"):
+        raise RasterUnsupported(
+            "Raster printing needs Pillow in the print-agent image. "
+            "Rebuild the agent image, or set PRINT_AGENT_RASTER=off. Ticket NOT printed."
+        )
+    if _non_cp437(text):
+        if not capabilities.get("raqm_available"):
+            raise RasterUnsupported(
+                "Hindi/Marathi text needs Pillow with libraqm (RAQM) shaping and this "
+                "agent has none. Rebuild the print-agent image with libraqm, or set "
+                "PRINT_AGENT_RASTER=off. Ticket NOT printed."
+            )
+        if not capabilities.get("devanagari_font_available"):
+            raise RasterUnsupported(
+                "No Devanagari TrueType font found. Install fonts-noto-core in the "
+                "print-agent image or set PRINT_AGENT_FONT_PATH to a Devanagari font. "
+                "Ticket NOT printed."
+            )
+    elif not capabilities.get("font_available"):
+        raise RasterUnsupported(
+            "Raster printing needs a TrueType font. Set PRINT_AGENT_FONT_PATH or use "
+            "PRINT_AGENT_RASTER=off. Ticket NOT printed."
+        )
+
+
+def _load_raster_font(path: str, size: int, *, shaping: bool):
+    """Load a font for raster. When shaping is required, never fall back to BASIC."""
     from PIL import ImageFont
 
-    path = _font_path()
-    if not path:
-        raise RuntimeError(
-            "raster printing needs a TrueType font; set PRINT_AGENT_FONT_PATH"
-        )
+    if not shaping:
+        return ImageFont.truetype(path, size)
     layout = getattr(getattr(ImageFont, "Layout", None), "RAQM", None)
+    if layout is None:
+        raise RasterUnsupported(
+            "Pillow has no RAQM layout engine for Devanagari shaping. "
+            "Rebuild the print-agent image with libraqm. Ticket NOT printed."
+        )
     try:
-        if layout is not None:
-            return ImageFont.truetype(path, size, layout_engine=layout)
-    except OSError:
-        pass
-    # Without libraqm, Devanagari conjuncts/matras may be positioned incorrectly.
-    return ImageFont.truetype(path, size)
+        return ImageFont.truetype(path, size, layout_engine=layout)
+    except Exception as exc:
+        raise RasterUnsupported(
+            f"Pillow could not initialise RAQM shaping ({exc}). "
+            "Rebuild the print-agent image with libraqm. Ticket NOT printed."
+        ) from exc
 
 
 def _wrap_for_font(line: str, font, max_px: int) -> list[str]:
@@ -288,17 +397,44 @@ def _wrap_for_font(line: str, font, max_px: int) -> list[str]:
     return out
 
 
-def render_payload_raster(payload: dict) -> bytes:
+def _payload_text_blob(payload: dict) -> str:
+    parts = [str(payload.get("plain_text") or "")]
+    for key in (
+        "title",
+        "business_name",
+        "business_address",
+        "tax_line",
+        "customer_name",
+        "table_name",
+    ):
+        parts.append(str(payload.get(key) or ""))
+    for line in payload.get("lines") or []:
+        if isinstance(line, dict):
+            parts.append(str(line.get("name") or ""))
+            parts.append(str(line.get("notes") or ""))
+    return "\n".join(parts)
+
+
+def render_payload_raster(payload: dict, *, capabilities: dict | None = None) -> bytes:
     """
     ESC/POS GS v 0 raster bitmap, used for Devanagari where cp437 cannot encode.
 
-    Unicode shaping depends on Pillow's libraqm; physical printer compatibility
-    is not claimed until tested on the target printer.
+    Hindi/Marathi requires Pillow built with libraqm and a Devanagari font. When
+    either is missing this raises RasterUnsupported instead of printing unshaped
+    tofu. Physical printer compatibility is not claimed until inspected on paper.
     """
     from PIL import Image, ImageDraw
 
+    caps = capabilities if capabilities is not None else _raster_capabilities()
+    text_blob = _payload_text_blob(payload)
+    shaping = _non_cp437(text_blob)
+    check_raster_support(text_blob, caps)
+
     width = 384 if _width_from_payload(payload) == 32 else 576
-    font = _load_raster_font(24 if width == 384 else 30)
+    font_path = caps["devanagari_font_path"] if shaping else caps["font_path"]
+    if not font_path:
+        raise RasterUnsupported("Raster font path missing. Ticket NOT printed.")
+    font = _load_raster_font(font_path, 24 if width == 384 else 30, shaping=shaping)
     margin = 4
     structured = bool(
         payload.get("business_name")
@@ -342,14 +478,7 @@ def _needs_raster(payload: dict) -> bool:
         return False
     if mode == "force":
         return True
-    parts = [str(payload.get("plain_text") or "")]
-    for key in ("title", "business_name", "business_address", "tax_line", "customer_name", "table_name"):
-        parts.append(str(payload.get(key) or ""))
-    for line in payload.get("lines") or []:
-        if isinstance(line, dict):
-            parts.append(str(line.get("name") or ""))
-            parts.append(str(line.get("notes") or ""))
-    return _non_cp437("\n".join(parts))
+    return _non_cp437(_payload_text_blob(payload))
 
 
 def _payload_text_lines(payload: dict) -> list[str]:
@@ -628,6 +757,7 @@ def build_printer_report(*, dry_run: bool, probe: bool = False) -> dict:
     printers: list[dict] = []
     probed: dict[tuple[str, int], str] = {}
     reachable: dict[tuple[str, int], tuple[bool | None, str]] = {}
+    caps = _raster_capabilities()
     for role in ("kitchen", "bar", "receipt"):
         host, port = resolve_printer(role)
         model = ""
@@ -661,6 +791,13 @@ def build_printer_report(*, dry_run: bool, probe: bool = False) -> dict:
         "agent_version": AGENT_VERSION,
         "script_sha256": _script_sha256(),
         "raster_mode": _raster_mode(),
+        "raqm_available": caps["raqm_available"],
+        "raster_available": caps["raster_available"],
+        "font_available": caps["font_available"],
+        "font_path": caps["font_path"],
+        "devanagari_font_available": caps["devanagari_font_available"],
+        "devanagari_font_path": caps["devanagari_font_path"],
+        "pillow_version": caps["pillow_version"],
         "printers": printers,
     }
 
@@ -794,8 +931,8 @@ def process_job(token: str, base: str, job: dict, *, dry_run: bool) -> None:
     payload = job.get("payload") or {}
     if not isinstance(payload, dict):
         payload = {}
-    data = render_job_escpos(payload)
     try:
+        data = render_job_escpos(payload)
         send_to_printer(role, data, dry_run=dry_run)
         _request(
             "POST",

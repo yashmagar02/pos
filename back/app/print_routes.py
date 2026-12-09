@@ -196,6 +196,33 @@ def retry_print_job(
     }
 
 
+@staff_router.post("/print-jobs/{job_id}/cancel")
+@limiter.limit("10/minute", key_func=rate_limit_key_user)
+def cancel_print_job(
+    request: Request,
+    response: Response,
+    job_id: int,
+    current_user: Annotated[
+        models.User, Depends(require_permission(Permission.SETTINGS_UPDATE))
+    ],
+    session: Session = Depends(get_session),
+):
+    """Cancel an open job (e.g. a stale claim). May duplicate if already printed."""
+    if current_user.tenant_id is None:
+        raise HTTPException(status_code=403, detail="Tenant required")
+    job = print_svc.cancel_job(
+        session,
+        current_user.tenant_id,
+        job_id,
+        reason="cancelled by staff",
+    )
+    status = print_svc.tenant_bridge_status(session, current_user.tenant_id)
+    return {
+        "job": print_svc.job_to_dict(job),
+        "bridge": status,
+    }
+
+
 @agent_router.post("/heartbeat")
 def agent_heartbeat(
     body: models.PrintAgentHeartbeat | None = None,
