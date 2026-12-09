@@ -1,4 +1,4 @@
-# India POS - Windows lifecycle wrapper for the local LAN deployment.
+﻿# India POS - Windows lifecycle wrapper for the local LAN deployment.
 #
 # Windows counterpart of install-local.sh / start-local.sh / stop-local.sh /
 # update-local.sh / health-check-local.sh. It drives the SAME Docker Compose
@@ -118,20 +118,21 @@ function Get-BackendImage {
     return 'python:3.12-slim'
 }
 
-function Invoke-OpenSsl {
-    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$OpenSslArgs)
+# Args are one pre-joined string: PowerShell mangles arrays handed to a native
+# command here, and OpenSSL rejects a single quoted argument list.
+function Invoke-OpenSsl([string]$OpenSslArgs) {
     $image = Get-BackendImage
-    & docker run --rm -v "${Root}\certs:/certs:ro" --entrypoint openssl $image @OpenSslArgs
+    & docker run --rm -v "${Root}\certs:/certs:ro" --entrypoint sh $image -c "openssl $OpenSslArgs" 2>$null
 }
 
 function Test-Certificate {
     if (-not (Test-Path certs/pos.local.pem) -or -not (Test-Path certs/pos.local-key.pem)) { return $false }
-    $certPub = Invoke-OpenSsl @('x509', '-in', '/certs/pos.local.pem', '-noout', '-pubkey')
-    $keyPub = Invoke-OpenSsl @('pkey', '-in', '/certs/pos.local-key.pem', '-pubout')
+    $certPub = Invoke-OpenSsl 'x509 -in /certs/pos.local.pem -noout -pubkey'
+    $keyPub = Invoke-OpenSsl 'pkey -in /certs/pos.local-key.pem -pubout'
     if (-not $certPub -or -not $keyPub) { return $false }
     if (($certPub -join "`n") -ne ($keyPub -join "`n")) { return $false }
 
-    $san = Invoke-OpenSsl @('x509', '-in', '/certs/pos.local.pem', '-noout', '-ext', 'subjectAltName')
+    $san = Invoke-OpenSsl 'x509 -in /certs/pos.local.pem -noout -ext subjectAltName'
     if (($san -join ' ') -notmatch 'DNS:pos\.local') { return $false }
     $ip = Get-LanIp
     if ($ip -and ($san -join ' ') -notmatch [regex]::Escape("IP Address:$ip")) { return $false }
@@ -592,3 +593,4 @@ switch ($Action) {
     'restore' { Invoke-Restore }
     'update' { Invoke-Update }
 }
+
