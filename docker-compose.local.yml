@@ -1,0 +1,110 @@
+# Local LAN Deployment Overlay (single restaurant, customer-owned server)
+#
+# Use with the base file and the local env file:
+#   docker compose --env-file config.env -f docker-compose.yml -f docker-compose.local.yml up -d
+#
+# - HAProxy terminates TLS with the mkcert certificate ./certs/pos.local.pem
+# - App is reachable at https://pos.local on the restaurant LAN
+# - Only HAProxy publishes ports (80/443). Requires Docker Compose v2.24+ for
+#   the `!reset` port overrides.
+# - Print agent runs on the bridge network and calls HAProxy by service name.
+#
+# The base file already defines the `pos2_net` network and the `pos_pgdata`
+# volume, so they must NOT be re-declared as external here: Compose creates them
+# on a fresh machine with no manual setup.
+
+services:
+  # Production settings: refuse placeholder secrets, disable /docs, secure cookies.
+  # Run the image as built: no Uvicorn auto-reload and no host source-tree mount.
+  back:
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8020"]
+    volumes: !override
+      - ./back/uploads:/app/uploads
+      - ./config.env:/app/config.env:ro
+      - ./CHANGELOG.md:/app/CHANGELOG.md:ro
+    environment:
+      - PRODUCTION=true
+      - PRODUCT_EDITION=india
+      # Belt and braces: never expose public API docs in a restaurant install.
+      - ENABLE_API_DOCS=false
+      - SAAS_PAYWALL_ENABLED=false
+      - CORS_ORIGINS=${CORS_ORIGINS:-https://pos.local}
+      - API_URL=/api
+      - WS_URL=/ws
+
+  # Must use the same PRODUCTION gate and SECRET_KEY as back.
+  ws-bridge:
+    environment:
+      - PRODUCTION=true
+      - PRODUCT_EDITION=india
+      - CORS_ORIGINS=${CORS_ORIGINS:-https://pos.local}
+
+  # Serve the built Angular app with nginx (not the dev server).
+  front:
+    build:
+      context: ./front
+      dockerfile: Dockerfile.prod
+      args:
+        COMMIT_HASH: ${COMMIT_HASH:-}
+    environment:
+      - API_URL=/api
+      - WS_URL=/ws
+      - NODE_ENV=production
+      - STRIPE_PUBLISHABLE_KEY=${STRIPE_PUBLISHABLE_KEY:-}
+      - GOOGLE_ANALYTICS_MEASUREMENT_ID=${GOOGLE_ANALYTICS_MEASUREMENT_ID:-}
+    volumes: !reset []
+    expose: !override ["80"]
+
+  # Do not publish PostgreSQL on the LAN. Only HAProxy publishes ports.
+  db:
+    ports: !reset []
+
+  redis:
+    ports: !reset []
+
+  # HAProxy: local TLS (mkcert pos.local) and LAN routing.
+  haproxy:
+    volumes:
+      - ./haproxy/haproxy.local.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ./certs:/certs:ro
+    ports:
+      - "80:80"
+      - "443:443"
+    networks:
+      - pos2_net
+      - pos-network
+
+  # Print agent on the bridge network (NOT host mode).
+  # Calls HAProxy over HTTPS internally (certificate trusted via SSL_CERT_FILE);
+  # reaches thermal printers by LAN IP on :9100.
+  print-agent:
+    build: ./scripts/print-agent
+    container_name: pos-print-agent
+    restart: unless-stopped
+    networks:
+      - pos-network
+    volumes:
+      - ./certs/rootCA.pem:/certs/rootCA.pem:ro
+      # Dry-run output is inspectable on the host: tmp/print-agent/print-agent-last.txt
+      - ./tmp/print-agent:/agent/dry-run
+    environment:
+      - PRINT_AGENT_API_BASE=https://haproxy/api
+      - SSL_CERT_FILE=/certs/rootCA.pem
+      - PRINT_AGENT_TOKEN=${PRINT_AGENT_TOKEN:-}
+      - PRINT_AGENT_POLL_SEC=2
+      - PRINT_AGENT_DRY_RUN_DIR=/agent/dry-run
+      - KITCHEN_PRINTER_HOST=${KITCHEN_PRINTER_HOST:-}
+      - KITCHEN_PRINTER_PORT=${KITCHEN_PRINTER_PORT:-9100}
+      - BAR_PRINTER_HOST=${BAR_PRINTER_HOST:-}
+      - BAR_PRINTER_PORT=${BAR_PRINTER_PORT:-9100}
+      - RECEIPT_PRINTER_HOST=${RECEIPT_PRINTER_HOST:-}
+      - RECEIPT_PRINTER_PORT=${RECEIPT_PRINTER_PORT:-9100}
+      - PRINT_AGENT_DRY_RUN=${PRINT_AGENT_DRY_RUN:-0}
+      - PRINT_AGENT_PROTOCOL=${PRINT_AGENT_PROTOCOL:-escpos}
+      - PRINT_AGENT_RASTER=${PRINT_AGENT_RASTER:-auto}
+      - PRINT_AGENT_FONT_PATH=${PRINT_AGENT_FONT_PATH:-}
+
+networks:
+  pos-network:
+    driver: bridge
+    name: pos-network

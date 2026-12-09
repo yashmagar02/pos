@@ -1014,6 +1014,10 @@ export interface LoyaltyProgramPublic {
 
 export interface PrintBridgeStatus {
   agent_online: boolean;
+  printers_reachable?: boolean | null;
+  printers?: PrintAgentPrinterReport[];
+  job_counts?: Record<string, number>;
+  failed_jobs?: PrintJob[];
   online_count: number;
   agent_count: number;
   last_seen_at: string | null;
@@ -1052,6 +1056,9 @@ export interface PrintAgentPrinterReport {
   port?: number;
   model?: string;
   source?: string;
+  /** TCP connect result from the agent; null in dry-run / unknown. */
+  reachable?: boolean | null;
+  error?: string;
 }
 
 export interface PrintAgentLastReport {
@@ -1059,6 +1066,7 @@ export interface PrintAgentLastReport {
   dry_run?: boolean;
   agent_version?: string;
   script_sha256?: string;
+  raster_mode?: 'auto' | 'off' | 'force' | string;
   printers?: PrintAgentPrinterReport[];
 }
 
@@ -1071,6 +1079,8 @@ export interface PrintAgent {
   revoked_at: string | null;
   created_at?: string | null;
   online: boolean;
+  /** True only when every reported printer accepted a TCP connection. */
+  printers_reachable?: boolean | null;
   /** Hosts / model probe from the last agent heartbeat */
   last_report?: PrintAgentLastReport | null;
   agent_version?: string | null;
@@ -5405,6 +5415,10 @@ export class ApiService {
     return this.http.post<PrintJobCreateResponse>(`${this.apiUrl}/print-jobs/test`, {
       printer_role: printerRole,
     });
+  }
+
+  retryPrintJob(jobId: number): Observable<PrintJobCreateResponse> {
+    return this.http.post<PrintJobCreateResponse>(`${this.apiUrl}/print-jobs/${jobId}/retry`, {});
   }
 
   listPrintJobs(limit = 50, status?: string): Observable<PrintJob[]> {

@@ -57,6 +57,64 @@ class TestRenderEscpos(unittest.TestCase):
         self.assertIn(b"RECEIPT\r\n", data)
         self.assertIn(b"\x1ba\x00", data)
 
+    def test_probe_printer_reachable(self):
+        import socket
+
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        host, port = server.getsockname()
+        try:
+            ok, error = self.mod.probe_printer_reachable(host, port, max_age=0)
+            self.assertTrue(ok, error)
+        finally:
+            server.close()
+
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        dead_port = closed.getsockname()[1]
+        closed.close()
+        ok, error = self.mod.probe_printer_reachable(host, dead_port, max_age=0)
+        self.assertFalse(ok)
+        self.assertTrue(error)
+
+    def test_dry_run_report_has_unknown_reachability(self):
+        report = self.mod.build_printer_report(dry_run=True)
+        self.assertTrue(report["dry_run"])
+        for row in report["printers"]:
+            self.assertIsNone(row["reachable"])
+            self.assertEqual(row["error"], "")
+
+    def test_devanagari_selects_raster_and_ascii_does_not(self):
+        import os
+
+        os.environ["PRINT_AGENT_RASTER"] = "auto"
+        ascii_payload = {"plain_text": "RECEIPT\nOrder #1\n", "paper_columns": 32}
+        hindi_payload = {"plain_text": "नमस्ते\nधन्यवाद\n", "paper_columns": 32}
+        marathi_payload = {"plain_text": "कृपया प्रतीक्षा करा\n", "paper_columns": 32}
+        self.assertFalse(self.mod._needs_raster(ascii_payload))
+        self.assertTrue(self.mod._needs_raster(hindi_payload))
+        self.assertTrue(self.mod._needs_raster(marathi_payload))
+        os.environ["PRINT_AGENT_RASTER"] = "off"
+        self.assertFalse(self.mod._needs_raster(hindi_payload))
+
+    def test_plain_protocol_never_rasters(self):
+        self.assertFalse(self.mod._needs_raster({"print_protocol": "plain", "plain_text": "नमस्ते"}))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("PIL") is not None,
+        "Pillow not installed on this host",
+    )
+    def test_raster_render_frames_gs_v0(self):
+        if not self.mod._font_path():
+            self.skipTest("no TrueType font on this host")
+        data = self.mod.render_payload_raster(
+            {"title": "RECEIPT", "plain_text": "नमस्ते\n", "paper_columns": 32}
+        )
+        self.assertIn(b"\x1dv0\x00", data)
+        self.assertTrue(data.startswith(b"\x1b@"))
+        self.assertTrue(data.endswith(b"\x1dV\x00"))
+
 
 if __name__ == "__main__":
     unittest.main()

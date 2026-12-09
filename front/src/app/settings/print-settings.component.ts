@@ -7,6 +7,7 @@ import {
   PrintAgent,
   PrintAgentPrinterReport,
   PrintBridgeStatus,
+  PrintJob,
 } from '../services/api.service';
 
 @Component({
@@ -38,6 +39,12 @@ import {
           @if (status()!.reported_agent_version) {
             <span class="hint"> · v{{ status()!.reported_agent_version }}</span>
           }
+        </p>
+      }
+
+      @if (status()!.agent_online && status()!.printers_reachable === false) {
+        <p class="hint warn" data-testid="print-printers-unreachable">
+          {{ 'SETTINGS.PRINTING_PRINTERS_UNREACHABLE' | translate }}
         </p>
       }
 
@@ -229,6 +236,11 @@ import {
                           @if (p.source) {
                             · {{ p.source }}
                           }
+                          @if (p.reachable === true) {
+                            <span class="online">· {{ 'SETTINGS.PRINTING_ONLINE' | translate }}</span>
+                          } @else if (p.reachable === false) {
+                            <span class="offline">· {{ 'SETTINGS.PRINTING_OFFLINE' | translate }}</span>
+                          }
                         </span>
                       </div>
                       @if (!a.revoked_at && isTestableRole(p.role)) {
@@ -286,6 +298,45 @@ import {
             </li>
           }
         </ul>
+      }
+
+      <h3>{{ 'SETTINGS.PRINTING_QUEUE_TITLE' | translate }}</h3>
+      <p class="hint" data-testid="print-queue-counts">
+        {{
+          'SETTINGS.PRINTING_QUEUE_COUNTS'
+            | translate
+              : {
+                  pending: status()?.job_counts?.['pending'] || 0,
+                  claimed: status()?.job_counts?.['claimed'] || 0,
+                  failed: status()?.job_counts?.['failed'] || 0,
+                  done: status()?.job_counts?.['done'] || 0,
+                }
+        }}
+      </p>
+      @if (status()?.failed_jobs?.length) {
+        <ul class="job-list" data-testid="print-failed-jobs">
+          @for (j of status()!.failed_jobs!; track j.id) {
+            <li class="job-row">
+              <span class="job-meta">
+                <!-- prettier-ignore -->
+                #{{ j.id }} · {{ j.printer_role }} · {{ j.error_message || ('SETTINGS.PRINTING_OFFLINE' | translate) }}
+              </span>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                [disabled]="retrying() !== null"
+                (click)="retry(j)"
+                [attr.data-testid]="'print-retry-' + j.id"
+              >
+                {{ 'SETTINGS.PRINTING_RETRY' | translate }}
+              </button>
+            </li>
+          }
+        </ul>
+      } @else {
+        <p class="hint" data-testid="print-failed-jobs-empty">
+          {{ 'SETTINGS.PRINTING_QUEUE_FAILED_EMPTY' | translate }}
+        </p>
       }
 
       <p class="hint docs">
@@ -405,6 +456,25 @@ import {
       .test-row-actions {
         margin-top: 0.5rem;
       }
+      .job-list {
+        list-style: none;
+        padding: 0;
+        margin: 0 0 1rem;
+      }
+      .job-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        padding: 0.35rem 0;
+        border-bottom: 1px solid #e2e8f0;
+      }
+      .job-meta {
+        font-size: 0.85rem;
+        color: #475569;
+        min-width: 0;
+      }
       .btn-sm {
         padding: 0.25rem 0.5rem;
         font-size: 0.8rem;
@@ -469,6 +539,7 @@ export class PrintSettingsComponent implements OnInit {
   readonly savingProtocol = signal(false);
   readonly protocolSaved = signal(false);
   readonly testing = signal<'kitchen' | 'bar' | 'receipt' | null>(null);
+  readonly retrying = signal<number | null>(null);
   readonly testMessage = signal<string | null>(null);
 
   deviceId = '';
@@ -605,6 +676,23 @@ export class PrintSettingsComponent implements OnInit {
       error: (err) => {
         this.error.set(err?.error?.detail ?? 'Failed to save disclaimer setting');
         this.savingDisclaimer.set(false);
+      },
+    });
+  }
+
+  retry(job: PrintJob): void {
+    this.retrying.set(job.id);
+    this.error.set(null);
+    this.api.retryPrintJob(job.id).subscribe({
+      next: (res) => {
+        this.status.set(res.bridge);
+        this.retrying.set(null);
+        this.testMessage.set(`Job #${res.job.id} → ${res.job.printer_role} (${res.job.status})`);
+        setTimeout(() => this.testMessage.set(null), 4000);
+      },
+      error: (err) => {
+        this.retrying.set(null);
+        this.error.set(err?.error?.detail ?? 'Retry failed');
       },
     });
   }

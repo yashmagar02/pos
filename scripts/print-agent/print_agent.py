@@ -16,11 +16,16 @@ Environment:
   BAR_PRINTER_PORT       Port (default kitchen/receipt port)
   RECEIPT_PRINTER_HOST   Host/IP for receipt role (default same as kitchen)
   RECEIPT_PRINTER_PORT   Port (default 9100)
-  PRINT_AGENT_DRY_RUN    If 1/true, write bytes to tmp/print-agent-last.bin instead of TCP
+  PRINT_AGENT_DRY_RUN    If 1/true, write bytes to PRINT_AGENT_DRY_RUN_DIR instead of TCP
+  PRINT_AGENT_DRY_RUN_DIR Output directory for dry-run files (default repo tmp/)
   PRINT_AGENT_PROBE      If 1/true, send Epson GS I model inquiry on TCP :9100
                          (OFF by default — many printers print garbage / blank pages)
   PRINT_AGENT_PROTOCOL   Override: escpos (thermal) or plain (office/HP). Job payload
                          print_protocol from Settings wins when set.
+  PRINT_AGENT_RASTER     auto (default): rasterize text that ESC/POS cp437 cannot
+                         encode (Hindi/Marathi). off: never rasterize. force: always.
+  PRINT_AGENT_FONT_PATH  TrueType font for raster mode. Defaults to Noto Sans
+                         Devanagari when installed in the container.
 
 Usage (from repo root):
   export PRINT_AGENT_API_BASE=http://127.0.0.1:4202/api
@@ -48,7 +53,7 @@ ESC = b"\x1b"
 GS = b"\x1d"
 
 # Keep in sync with back/app/print_agent_version.py EXPECTED_PRINT_AGENT_VERSION.
-AGENT_VERSION = "1.3.0"
+AGENT_VERSION = "1.4.0"
 
 DOCS_URL = (
     "https://github.com/satisfecho/pos/blob/development/docs/0070-hardware-printing.md"
@@ -221,6 +226,130 @@ def _protocol_from_payload(payload: dict | None) -> str:
             return raw
     env = _env("PRINT_AGENT_PROTOCOL", "escpos").lower()
     return env if env in ("escpos", "plain") else "escpos"
+
+
+def _raster_mode() -> str:
+    mode = _env("PRINT_AGENT_RASTER", "auto").lower()
+    return mode if mode in ("auto", "off", "force") else "auto"
+
+
+def _non_cp437(text: str) -> bool:
+    try:
+        (text or "").encode("cp437")
+        return False
+    except UnicodeEncodeError:
+        return True
+
+
+def _font_path() -> str | None:
+    explicit = _env("PRINT_AGENT_FONT_PATH")
+    candidates = [
+        explicit,
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    for path in candidates:
+        if path and Path(path).is_file():
+            return path
+    return None
+
+
+def _load_raster_font(size: int):
+    from PIL import ImageFont
+
+    path = _font_path()
+    if not path:
+        raise RuntimeError(
+            "raster printing needs a TrueType font; set PRINT_AGENT_FONT_PATH"
+        )
+    layout = getattr(getattr(ImageFont, "Layout", None), "RAQM", None)
+    try:
+        if layout is not None:
+            return ImageFont.truetype(path, size, layout_engine=layout)
+    except OSError:
+        pass
+    # Without libraqm, Devanagari conjuncts/matras may be positioned incorrectly.
+    return ImageFont.truetype(path, size)
+
+
+def _wrap_for_font(line: str, font, max_px: int) -> list[str]:
+    if not line:
+        return [""]
+    out: list[str] = []
+    current = ""
+    for char in line:
+        if current and font.getlength(current + char) > max_px:
+            out.append(current)
+            current = char
+        else:
+            current += char
+    out.append(current)
+    return out
+
+
+def render_payload_raster(payload: dict) -> bytes:
+    """
+    ESC/POS GS v 0 raster bitmap, used for Devanagari where cp437 cannot encode.
+
+    Unicode shaping depends on Pillow's libraqm; physical printer compatibility
+    is not claimed until tested on the target printer.
+    """
+    from PIL import Image, ImageDraw
+
+    width = 384 if _width_from_payload(payload) == 32 else 576
+    font = _load_raster_font(24 if width == 384 else 30)
+    margin = 4
+    structured = bool(
+        payload.get("business_name")
+        or payload.get("lines")
+        or payload.get("order_id") is not None
+    )
+    if structured:
+        text_lines = _payload_text_lines(payload)
+    else:
+        text_lines = (payload.get("plain_text") or "").replace("\r\n", "\n").split("\n")
+    lines: list[str] = []
+    for text_line in text_lines:
+        lines.extend(_wrap_for_font(text_line, font, width - margin * 2))
+    line_height = max(1, int(font.size * 1.4))
+    height = max(1, line_height * len(lines) + margin * 2)
+    image = Image.new("L", (width, height), 255)
+    draw = ImageDraw.Draw(image)
+    y = margin
+    for text_line in lines:
+        draw.text((margin, y), text_line, font=font, fill=0)
+        y += line_height
+    bw = image.convert("1", dither=Image.Dither.NONE)
+    # Pillow bit 1 = white; ESC/POS bit 1 = black dot.
+    raster = bytes(byte ^ 0xFF for byte in bw.tobytes())
+    row_bytes = width // 8
+    out = bytearray()
+    _escpos_init(out)
+    out.extend(GS + b"v0" + b"\x00")
+    out.extend(bytes([row_bytes & 0xFF, row_bytes >> 8, height & 0xFF, (height >> 8) & 0xFF]))
+    out.extend(raster)
+    out.extend(b"\r\n\r\n\r\n")
+    out.extend(GS + b"V\x00")
+    return bytes(out)
+
+
+def _needs_raster(payload: dict) -> bool:
+    if _protocol_from_payload(payload) == "plain":
+        return False
+    mode = _raster_mode()
+    if mode == "off":
+        return False
+    if mode == "force":
+        return True
+    parts = [str(payload.get("plain_text") or "")]
+    for key in ("title", "business_name", "business_address", "tax_line", "customer_name", "table_name"):
+        parts.append(str(payload.get(key) or ""))
+    for line in payload.get("lines") or []:
+        if isinstance(line, dict):
+            parts.append(str(line.get("name") or ""))
+            parts.append(str(line.get("notes") or ""))
+    return _non_cp437("\n".join(parts))
 
 
 def _payload_text_lines(payload: dict) -> list[str]:
@@ -426,6 +555,8 @@ def render_job_escpos(payload: dict) -> bytes:
             ]
             plain = "\n".join(lines) + "\n"
         return render_plain_text(plain, printed_at=printed_at)
+    if _needs_raster(payload):
+        return render_payload_raster(payload)
     if structured:
         return render_payload_escpos(payload)
     plain = payload.get("plain_text") or ""
@@ -490,23 +621,30 @@ def build_printer_report(*, dry_run: bool, probe: bool = False) -> dict:
     """
     Status payload for heartbeat → Settings → Printing.
 
-    Never sends bytes to the printer unless probe=True (opt-in). Probes are
-    deduped by host:port so kitchen/bar/receipt sharing one IP hit once.
+    Reachability is a TCP connect only (no bytes sent). Model probes are opt-in
+    because many printers print garbage for GS I. Probes are deduped by
+    host:port so kitchen/bar/receipt sharing one IP hit once.
     """
     printers: list[dict] = []
     probed: dict[tuple[str, int], str] = {}
+    reachable: dict[tuple[str, int], tuple[bool | None, str]] = {}
     for role in ("kitchen", "bar", "receipt"):
         host, port = resolve_printer(role)
         model = ""
         if dry_run:
             model = "dry-run (no TCP probe)"
-        elif probe:
-            key = (host, port)
-            if key not in probed:
-                probed[key] = probe_printer_model(host, port)
-            model = probed[key]
+            up, error = None, ""
         else:
-            model = ""
+            key = (host, port)
+            if key not in reachable:
+                reachable[key] = probe_printer_reachable(host, port)
+            up, error = reachable[key]
+            if probe:
+                if key not in probed:
+                    probed[key] = probe_printer_model(host, port)
+                model = probed[key]
+            else:
+                model = ""
         printers.append(
             {
                 "role": role,
@@ -514,14 +652,36 @@ def build_printer_report(*, dry_run: bool, probe: bool = False) -> dict:
                 "port": port,
                 "model": model,
                 "source": _printer_source(role),
+                "reachable": up,
+                "error": error,
             }
         )
     return {
         "dry_run": dry_run,
         "agent_version": AGENT_VERSION,
         "script_sha256": _script_sha256(),
+        "raster_mode": _raster_mode(),
         "printers": printers,
     }
+
+
+_REACH_CACHE: dict[tuple[str, int], tuple[float, bool, str]] = {}
+
+
+def probe_printer_reachable(host: str, port: int, *, max_age: float = 30.0) -> tuple[bool, str]:
+    """TCP connect test for :9100; cached so a dead printer does not stall every heartbeat."""
+    key = (host, port)
+    now = time.monotonic()
+    cached = _REACH_CACHE.get(key)
+    if cached and now - cached[0] < max_age:
+        return cached[1], cached[2]
+    try:
+        with socket.create_connection((host, port), timeout=2.0):
+            result = (True, "")
+    except OSError as exc:
+        result = (False, str(exc)[:160])
+    _REACH_CACHE[key] = (now, result[0], result[1])
+    return result
 
 
 def probe_printer_model(host: str, port: int) -> str:
@@ -607,7 +767,12 @@ def log_printer_config(*, dry_run: bool, probe: bool) -> dict:
 
 def send_to_printer(role: str, data: bytes, *, dry_run: bool) -> None:
     if dry_run:
-        out_dir = Path(__file__).resolve().parents[2] / "tmp"
+        raw_dir = _env("PRINT_AGENT_DRY_RUN_DIR")
+        if raw_dir:
+            out_dir = Path(raw_dir)
+        else:
+            script = Path(__file__).resolve()
+            out_dir = script.parents[2] / "tmp" if len(script.parents) > 2 else Path("/tmp")
         out_dir.mkdir(parents=True, exist_ok=True)
         path = out_dir / "print-agent-last.bin"
         path.write_bytes(data)

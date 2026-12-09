@@ -174,6 +174,28 @@ def create_test_print_job(
     }
 
 
+@staff_router.post("/print-jobs/{job_id}/retry")
+@limiter.limit("10/minute", key_func=rate_limit_key_user)
+def retry_print_job(
+    request: Request,
+    response: Response,
+    job_id: int,
+    current_user: Annotated[
+        models.User, Depends(require_permission(Permission.SETTINGS_UPDATE))
+    ],
+    session: Session = Depends(get_session),
+):
+    """Requeue a failed print job after the printer problem is fixed."""
+    if current_user.tenant_id is None:
+        raise HTTPException(status_code=403, detail="Tenant required")
+    job = print_svc.retry_job(session, current_user.tenant_id, job_id)
+    status = print_svc.tenant_bridge_status(session, current_user.tenant_id)
+    return {
+        "job": print_svc.job_to_dict(job),
+        "bridge": status,
+    }
+
+
 @agent_router.post("/heartbeat")
 def agent_heartbeat(
     body: models.PrintAgentHeartbeat | None = None,

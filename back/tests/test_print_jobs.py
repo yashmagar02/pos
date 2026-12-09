@@ -354,6 +354,95 @@ class TestPrintJobs(PgClientTestCase):
         )
         self.assertEqual(bad_role.status_code, 400)
 
+    def test_bridge_status_reports_printer_reachability(self) -> None:
+        h = _bearer_headers(self.owner_a)
+        agent = self.client.post(
+            "/tenant/print-agents",
+            headers=h,
+            json={"device_id": "pi-reach"},
+        ).json()
+        token = agent["token"]
+        hb = self.client.post(
+            "/print-agent/heartbeat",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "dry_run": False,
+                "printers": [
+                    {"role": "kitchen", "host": "10.0.0.5", "port": 9100, "reachable": True},
+                    {"role": "receipt", "host": "10.0.0.6", "port": 9100, "reachable": False, "error": "refused"},
+                ],
+            },
+        )
+        self.assertEqual(hb.status_code, 200, hb.text)
+        self.assertFalse(hb.json()["printers_reachable"])
+        st = self.client.get("/print-jobs/status", headers=h).json()
+        self.assertFalse(st["printers_reachable"])
+        self.assertEqual(len(st["printers"]), 2)
+        self.assertEqual(st["printers"][1]["error"], "refused")
+
+    def test_duplicate_order_job_is_not_queued_twice(self) -> None:
+        h = _bearer_headers(self.owner_a)
+        first = self.client.post(
+            "/print-jobs",
+            headers=h,
+            json={"job_type": "kitchen", "order_id": self.order_id},
+        )
+        second = self.client.post(
+            "/print-jobs",
+            headers=h,
+            json={"job_type": "kitchen", "order_id": self.order_id},
+        )
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(first.json()["job"]["id"], second.json()["job"]["id"])
+        receipt = self.client.post(
+            "/print-jobs",
+            headers=h,
+            json={"job_type": "receipt", "order_id": self.order_id},
+        )
+        self.assertNotEqual(first.json()["job"]["id"], receipt.json()["job"]["id"])
+
+    def test_failed_job_can_be_retried(self) -> None:
+        h = _bearer_headers(self.owner_a)
+        agent = self.client.post(
+            "/tenant/print-agents",
+            headers=h,
+            json={"device_id": "pi-retry"},
+        ).json()
+        token = agent["token"]
+        job = self.client.post(
+            "/print-jobs",
+            headers=h,
+            json={"job_type": "kitchen", "payload": {"plain_text": "RETRY\n"}},
+        ).json()["job"]
+        claimed = self.client.get(
+            "/print-agent/jobs",
+            headers={"Authorization": f"Bearer {token}"},
+        ).json()
+        self.assertEqual(claimed[0]["id"], job["id"])
+        failed = self.client.post(
+            f"/print-agent/jobs/{job['id']}/complete",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"status": "failed", "error_message": "connection refused"},
+        )
+        self.assertEqual(failed.status_code, 200, failed.text)
+        self.assertEqual(failed.json()["status"], "failed")
+
+        status = self.client.get("/print-jobs/status", headers=h).json()
+        self.assertGreaterEqual(status["job_counts"].get("failed", 0), 1)
+        self.assertEqual(status["failed_jobs"][0]["id"], job["id"])
+
+        retried = self.client.post(f"/print-jobs/{job['id']}/retry", headers=h)
+        self.assertEqual(retried.status_code, 200, retried.text)
+        body = retried.json()["job"]
+        self.assertEqual(body["status"], "pending")
+        self.assertIsNone(body["error_message"])
+        self.assertIsNone(body["claimed_by_agent_id"])
+        self.assertGreaterEqual(retried.json()["bridge"]["job_counts"].get("pending", 0), 1)
+
+        again = self.client.post(f"/print-jobs/{job['id']}/retry", headers=h)
+        self.assertEqual(again.status_code, 400)
+
     def test_print_agent_version_constant_matches_script(self) -> None:
         from pathlib import Path
         import re
