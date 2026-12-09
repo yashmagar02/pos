@@ -3,7 +3,18 @@ from enum import Enum
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON as SA_JSON, Column, Date, DateTime, Enum as SAEnum, Text, Time, UniqueConstraint
+from sqlalchemy import (
+    JSON as SA_JSON,
+    Column,
+    Date,
+    DateTime,
+    Enum as SAEnum,
+    Index,
+    Text,
+    Time,
+    UniqueConstraint,
+    text as sa_text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PGUUID
 from sqlmodel import Field, Relationship, SQLModel
 
@@ -3145,6 +3156,22 @@ class PrintJob(TenantMixin, table=True):
     """Queued kitchen/receipt print job for a LAN agent (#317)."""
 
     __tablename__ = "print_job"
+    # Concurrency-safe duplicate suppression: at most one *open* job per
+    # tenant/order/type/role. Terminal jobs (done/failed/cancelled) stay
+    # reprintable because they are outside the partial index.
+    __table_args__ = (
+        Index(
+            "uq_print_job_open_order_role",
+            "tenant_id",
+            "order_id",
+            "job_type",
+            "printer_role",
+            unique=True,
+            postgresql_where=sa_text(
+                "status IN ('pending', 'claimed') AND order_id IS NOT NULL"
+            ),
+        ),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
     job_type: str = Field(max_length=16)  # kitchen | receipt
@@ -3189,6 +3216,15 @@ class PrintAgentHeartbeat(SQLModel):
     dry_run: bool | None = None
     printers: list[dict[str, Any]] | None = None
     agent_version: str | None = Field(default=None, max_length=32)
+    script_sha256: str | None = Field(default=None, max_length=64)
+    raster_mode: str | None = Field(default=None, max_length=16)
+    raqm_available: bool | None = None
+    raster_available: bool | None = None
+    font_available: bool | None = None
+    devanagari_font_available: bool | None = None
+    font_path: str | None = Field(default=None, max_length=200)
+    devanagari_font_path: str | None = Field(default=None, max_length=200)
+    pillow_version: str | None = Field(default=None, max_length=32)
 
 
 class PrintTestJobCreate(SQLModel):

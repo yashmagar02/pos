@@ -161,8 +161,8 @@ Legend for **State**: `exists` = verified in current code, `partial` = exists bu
 | ID | Requirement | State | Current evidence | Target |
 |----|-------------|-------|------------------|--------|
 | FR-PRT-01 | Queue print jobs server-side and deliver them to LAN printers reliably | exists | `PrintJob`, `back/app/print_service.py`, `scripts/print-agent/print_agent.py` | Queue, heartbeat, claim/complete, failure ack, retry endpoint, reachability report (M8a) |
-| FR-PRT-02 | Support 58 mm (32 col) and 80 mm (48 col) thermal printers | exists | `print_agent.py` width handling, tenant paper setting | Keep; raster path for Devanagari behind `PRINT_AGENT_RASTER` |
-| FR-PRT-03 | Print kitchen tickets per station, with reprint and duplicate suppression | exists | `printer_role`, job types, open-job dedupe | Duplicate pending/claimed job per order+role is suppressed; failed jobs retry from the queue UI |
+| FR-PRT-02 | Support 58 mm (32 col) and 80 mm (48 col) thermal printers | exists | `print_agent.py` width handling, tenant paper setting | Raster path for Devanagari behind `PRINT_AGENT_RASTER`; missing RAQM/font fails the job instead of printing unshaped text |
+| FR-PRT-03 | Print kitchen tickets per station, with reprint and duplicate suppression | exists | `printer_role`, job types, `uq_print_job_open_order_role` partial unique index | DB-level duplicate suppression for open jobs (M8a.1); failed/stale jobs are cancelled+retried explicitly from the queue UI |
 | FR-PRT-04 | Print GST receipt with QR and invoice number | partial | Receipt template exists for Spain | India template; GST legal activation pending CA decisions |
 | FR-PRT-05 | Open cash drawer on cash settlement | new | Explicitly out of scope upstream | Add via ESC/POS kick command; not implemented |
 | FR-PRT-06 | Printing works when WAN is down and the backend is on the LAN | partial | Agent polls the local backend over HTTPS | LAN path exists; WAN-disabled print test not run |

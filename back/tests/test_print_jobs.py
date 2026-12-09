@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 from pg_client_mixin import PgClientTestCase
+from sqlalchemy import text
+from sqlmodel import Session
 
 from app import models, security
 from app import print_service as print_svc
@@ -443,6 +446,170 @@ class TestPrintJobs(PgClientTestCase):
         again = self.client.post(f"/print-jobs/{job['id']}/retry", headers=h)
         self.assertEqual(again.status_code, 400)
 
+    def test_completed_job_can_be_reprinted_same_role(self) -> None:
+        h = _bearer_headers(self.owner_a)
+        agent = self.client.post(
+            "/tenant/print-agents",
+            headers=h,
+            json={"device_id": "pi-reprint"},
+        ).json()
+        token = agent["token"]
+        first = self.client.post(
+            "/print-jobs",
+            headers=h,
+            json={"job_type": "kitchen", "order_id": self.order_id},
+        ).json()["job"]
+        self.client.get(
+            "/print-agent/jobs",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        done = self.client.post(
+            f"/print-agent/jobs/{first['id']}/complete",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"status": "done"},
+        )
+        self.assertEqual(done.status_code, 200, done.text)
+
+        second = self.client.post(
+            "/print-jobs",
+            headers=h,
+            json={"job_type": "kitchen", "order_id": self.order_id},
+        )
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertNotEqual(first["id"], second.json()["job"]["id"])
+        self.assertEqual(second.json()["job"]["status"], "pending")
+
+    def test_duplicate_completion_does_not_regress_done(self) -> None:
+        h = _bearer_headers(self.owner_a)
+        agent = self.client.post(
+            "/tenant/print-agents",
+            headers=h,
+            json={"device_id": "pi-idem"},
+        ).json()
+        token = agent["token"]
+        job = self.client.post(
+            "/print-jobs",
+            headers=h,
+            json={"job_type": "kitchen", "payload": {"plain_text": "IDEM\n"}},
+        ).json()["job"]
+        self.client.get(
+            "/print-agent/jobs",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        first = self.client.post(
+            f"/print-agent/jobs/{job['id']}/complete",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"status": "done"},
+        )
+        self.assertEqual(first.status_code, 200, first.text)
+        late = self.client.post(
+            f"/print-agent/jobs/{job['id']}/complete",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"status": "failed", "error_message": "late ack after print"},
+        )
+        self.assertEqual(late.status_code, 200, late.text)
+        self.assertEqual(late.json()["status"], "done")
+        self.assertIsNone(late.json()["error_message"])
+
+    def test_stale_claim_can_be_cancelled_then_retried(self) -> None:
+        h = _bearer_headers(self.owner_a)
+        agent = self.client.post(
+            "/tenant/print-agents",
+            headers=h,
+            json={"device_id": "pi-stale"},
+        ).json()
+        token = agent["token"]
+        job = self.client.post(
+            "/print-jobs",
+            headers=h,
+            json={"job_type": "kitchen", "payload": {"plain_text": "STALE\n"}},
+        ).json()["job"]
+        self.client.get(
+            "/print-agent/jobs",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        # Age the claim so the status endpoint reports it as stale.
+        row = self.session.get(models.PrintJob, job["id"])
+        row.claimed_at = row.claimed_at - timedelta(
+            seconds=print_svc.STALE_CLAIM_SECONDS + 5
+        )
+        self.session.add(row)
+        self.session.commit()
+
+        status = self.client.get("/print-jobs/status", headers=h).json()
+        stale_ids = [j["id"] for j in status["stale_claimed_jobs"]]
+        self.assertIn(job["id"], stale_ids)
+
+        cancelled = self.client.post(f"/print-jobs/{job['id']}/cancel", headers=h)
+        self.assertEqual(cancelled.status_code, 200, cancelled.text)
+        self.assertEqual(cancelled.json()["job"]["status"], "cancelled")
+
+        retried = self.client.post(f"/print-jobs/{job['id']}/retry", headers=h)
+        self.assertEqual(retried.status_code, 200, retried.text)
+        self.assertEqual(retried.json()["job"]["status"], "pending")
+
+    def test_retry_conflicts_with_another_open_job(self) -> None:
+        h = _bearer_headers(self.owner_a)
+        agent = self.client.post(
+            "/tenant/print-agents",
+            headers=h,
+            json={"device_id": "pi-conflict"},
+        ).json()
+        token = agent["token"]
+        old = self.client.post(
+            "/print-jobs",
+            headers=h,
+            json={"job_type": "kitchen", "order_id": self.order_id},
+        ).json()["job"]
+        self.client.get(
+            "/print-agent/jobs",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.client.post(
+            f"/print-agent/jobs/{old['id']}/complete",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"status": "failed", "error_message": "paper out"},
+        )
+        newer = self.client.post(
+            "/print-jobs",
+            headers=h,
+            json={"job_type": "kitchen", "order_id": self.order_id},
+        ).json()["job"]
+        self.assertNotEqual(old["id"], newer["id"])
+
+        conflict = self.client.post(f"/print-jobs/{old['id']}/retry", headers=h)
+        self.assertEqual(conflict.status_code, 409, conflict.text)
+        self.assertIn(str(newer["id"]), conflict.json()["detail"])
+
+    def test_bridge_status_exposes_raster_capabilities(self) -> None:
+        h = _bearer_headers(self.owner_a)
+        agent = self.client.post(
+            "/tenant/print-agents",
+            headers=h,
+            json={"device_id": "pi-raster"},
+        ).json()
+        token = agent["token"]
+        hb = self.client.post(
+            "/print-agent/heartbeat",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "dry_run": False,
+                "agent_version": "1.5.0",
+                "printers": [],
+                "raqm_available": False,
+                "raster_available": True,
+                "font_available": True,
+                "devanagari_font_available": False,
+                "raster_mode": "auto",
+            },
+        )
+        self.assertEqual(hb.status_code, 200, hb.text)
+        st = self.client.get("/print-jobs/status", headers=h).json()
+        self.assertFalse(st["raster"]["raqm_available"])
+        self.assertTrue(st["raster"]["raster_available"])
+        self.assertFalse(st["raster"]["devanagari_font_available"])
+        self.assertEqual(st["raster"]["raster_mode"], "auto")
+
     def test_print_agent_version_constant_matches_script(self) -> None:
         from pathlib import Path
         import re
@@ -526,6 +693,92 @@ class TestPrintJobs(PgClientTestCase):
             json={"job_type": "kitchen", "payload": {"plain_text": "overflow\n"}},
         )
         self.assertEqual(r.status_code, 429, r.text)
+
+
+class TestPrintJobConcurrency(unittest.TestCase):
+    """PostgreSQL proof that concurrent enqueues create one open job.
+
+    Uses independent Sessions (not the shared TestClient session) so the race is
+    real: the partial unique index decides the winner and create_job returns it.
+    """
+
+    def setUp(self) -> None:
+        from app.db import engine
+
+        self.engine = engine
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_print_job_open_order_role "
+                    "ON print_job (tenant_id, order_id, job_type, printer_role) "
+                    "WHERE status IN ('pending', 'claimed') AND order_id IS NOT NULL"
+                )
+            )
+        with Session(engine) as s:
+            tenant = models.Tenant(name="Print concurrency tenant")
+            s.add(tenant)
+            s.commit()
+            s.refresh(tenant)
+            order = models.Order(
+                tenant_id=tenant.id,
+                status=models.OrderStatus.pending,
+                customer_name="Race",
+            )
+            s.add(order)
+            s.commit()
+            s.refresh(order)
+            self.tenant_id = tenant.id
+            self.order_id = order.id
+
+    def tearDown(self) -> None:
+        with Session(self.engine) as s:
+            s.exec(
+                text("DELETE FROM print_job WHERE tenant_id = :t").bindparams(
+                    t=self.tenant_id
+                )
+            )
+            s.exec(
+                text('DELETE FROM "order" WHERE id = :o').bindparams(o=self.order_id)
+            )
+            s.exec(
+                text("DELETE FROM tenant WHERE id = :t").bindparams(t=self.tenant_id)
+            )
+            s.commit()
+
+    def test_two_concurrent_enqueues_create_one_open_job(self) -> None:
+        import threading
+
+        payload = {
+            "plain_text": "CONCURRENT\n",
+            "lines": [{"name": "Race item", "quantity": 1, "price_cents": 100}],
+        }
+        barrier = threading.Barrier(2)
+
+        def enqueue() -> int:
+            with Session(self.engine) as s:
+                barrier.wait(timeout=5)
+                job = print_svc.create_job(
+                    s,
+                    tenant_id=self.tenant_id,
+                    user_id=None,
+                    job_type="kitchen",
+                    order_id=self.order_id,
+                    payload=dict(payload),
+                )
+                return int(job.id)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ids = [f.result(timeout=20) for f in (pool.submit(enqueue), pool.submit(enqueue))]
+
+        self.assertEqual(len(set(ids)), 1, ids)
+        with Session(self.engine) as s:
+            open_count = s.exec(
+                text(
+                    "SELECT count(*) FROM print_job WHERE tenant_id = :t "
+                    "AND order_id = :o AND status IN ('pending','claimed')"
+                ).bindparams(t=self.tenant_id, o=self.order_id)
+            ).one()
+        self.assertEqual(int(open_count[0]), 1)
 
 
 if __name__ == "__main__":

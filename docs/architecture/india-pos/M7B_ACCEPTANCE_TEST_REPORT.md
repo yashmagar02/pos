@@ -120,3 +120,34 @@ client" criteria, so no result is recorded as verified.
 5. Reboot the server and the client; confirm data and login persist.
 6. Run a backup -> restore drill on a copy and record commands and row counts.
 7. Attach the actual outputs to this report and replace labels accordingly.
+
+---
+
+# M8a.1 runtime addendum (partial M7b re-check)
+
+Environment: Windows 11 development host, Docker Engine 29.6.2, Docker Compose
+v5.3.1, `postgres:18-alpine3.23`, `pos-back` image built from `back/Dockerfile`,
+print-agent image built from `scripts/print-agent/Dockerfile`. This is **not** the
+clean Ubuntu 24.04 target host, so no M7b acceptance item is marked verified.
+
+| Item | Label | Evidence |
+|------|-------|----------|
+| Docker engine reachable | **Verified locally** | `docker info` -> ServerVersion 29.6.2 |
+| Database bootstrap on a virgin volume | **Verified locally** | `python -m app.migrate` applied every migration, ending at `20261209120000` |
+| Migration idempotency | **Verified locally** | second run -> "Database is up to date (version 20261209120000)" |
+| Backend image build | **Verified locally** | `docker compose build back` succeeded |
+| Backend tests against PostgreSQL | **Verified locally** | print tests 23 OK (1 skipped); see M8A report |
+| Print-agent image build (Pillow + fonts + RAQM) | **Verified locally** | RAQM True, Noto Devanagari present; Hindi/Marathi raster renders |
+| Angular production-ish build | **Verified locally** | `ng build --configuration development` succeeded |
+| HAProxy certificate load and real TLS handshake | **Not run** | requires the target host install with generated certs |
+| Production backend without `--reload` or source bind mount | **Not run** | only the dev overlay was used here |
+| Owner registration, login, main POS routes on installed host | **Not run** | no installed host |
+| Agent authenticated heartbeat + reachability on LAN | **Partially verified** | heartbeat + reachability covered by backend tests; no real LAN printer |
+| Test print / dry-run output inspection | **Not run** | no agent container running against a printer |
+| Second LAN client access | **Not run** | no second device in this environment |
+| WAN down, LAN billing/kitchen/printing continue | **Not run** | no target LAN |
+| Backup + restore drill | **Not run** | no target host |
+| Update success and injected failures | **Not run** | no target host |
+
+These gaps are unchanged from the main report above and remain the blockers for
+marking M7b accepted.

@@ -256,13 +256,38 @@ Server firewall:
   are tenant settings (Settings -> Printing).
 - Heartbeats report a TCP reachability result per printer (no bytes sent). The
   UI and `./health-check-local.sh` distinguish container running, authenticated
-  heartbeat, and printer reachability.
+  heartbeat, and printer reachability. TCP reachable does not prove the printer
+  can print: paper, cover, or power can still block it.
+- Heartbeats also report `raqm_available`, `raster_available`, `font_available`,
+  and `devanagari_font_available`. The image build fails if libraqm or the Noto
+  Devanagari font is missing, so a broken image never ships silently.
 - Dry-run mode writes the exact bytes to `tmp/print-agent/print-agent-last.bin`
   and a readable preview to `tmp/print-agent/print-agent-last.txt`.
 - Devanagari (Hindi/Marathi) uses a raster bitmap path (`PRINT_AGENT_RASTER=auto`)
-  with Noto Sans Devanagari in the container. The code path and dry-run output are
-  tested; **physical printer output is not tested**. ESC/POS output for Epson
-  TM-T88VII and TM-m30III is designed but **not tested on hardware**.
+  with Noto Sans Devanagari in the container. If shaping (RAQM) or the Devanagari
+  font is missing, the job **fails with an actionable error** instead of printing
+  unshaped text. The code path and dry-run output are tested; **physical printer
+  output is not tested**. ESC/POS output for Epson TM-T88VII and TM-m30III is
+  designed but **not tested on hardware**.
+
+### Delivery semantics and staff recovery
+
+Printing is **at-most-once** by default and never auto-resends:
+
+- An agent claims a job, prints it, then acks `done`. If the ack is lost, the job
+  stays `claimed`; it is **not** requeued automatically.
+- A `claimed` job older than 5 minutes is listed under **Stale claims** in
+  Settings -> Printing. Staff must decide:
+  1. Check the printer for the paper ticket.
+  2. If it printed, press **Cancel** - the job closes without a reprint.
+  3. If it did not print, press **Cancel** then **Retry** on the failed list.
+- Cancel-then-retry can print a **duplicate ticket** if the printer already
+  received the bytes. That is the deliberate trade-off: a duplicate is safer than
+  a silently lost kitchen order, and only staff can trigger it.
+- Duplicate completion requests are idempotent: a terminal job (`done` /`failed`
+  /`cancelled`) is never changed by a later ack, so a late "failed" cannot
+  overwrite a successful print.
+
 
 ---
 

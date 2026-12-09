@@ -1012,12 +1012,24 @@ export interface LoyaltyProgramPublic {
   wallet?: LoyaltyWalletStatus;
 }
 
+export interface PrintRasterCapabilities {
+  raqm_available?: boolean | null;
+  raster_available?: boolean | null;
+  font_available?: boolean | null;
+  devanagari_font_available?: boolean | null;
+  raster_mode?: string | null;
+  font_path?: string | null;
+}
+
 export interface PrintBridgeStatus {
   agent_online: boolean;
   printers_reachable?: boolean | null;
   printers?: PrintAgentPrinterReport[];
   job_counts?: Record<string, number>;
   failed_jobs?: PrintJob[];
+  stale_claimed_jobs?: PrintJob[];
+  stale_claim_seconds?: number;
+  raster?: PrintRasterCapabilities | null;
   online_count: number;
   agent_count: number;
   last_seen_at: string | null;
@@ -5419,6 +5431,10 @@ export class ApiService {
 
   retryPrintJob(jobId: number): Observable<PrintJobCreateResponse> {
     return this.http.post<PrintJobCreateResponse>(`${this.apiUrl}/print-jobs/${jobId}/retry`, {});
+  }
+
+  cancelPrintJob(jobId: number): Observable<PrintJobCreateResponse> {
+    return this.http.post<PrintJobCreateResponse>(`${this.apiUrl}/print-jobs/${jobId}/cancel`, {});
   }
 
   listPrintJobs(limit = 50, status?: string): Observable<PrintJob[]> {
