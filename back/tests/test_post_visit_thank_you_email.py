@@ -13,8 +13,8 @@ _repo_root = os.path.dirname(_back_dir)
 if _repo_root and os.path.basename(_back_dir) == "back" and _repo_root not in sys.path:
     sys.path.insert(0, _repo_root)
 
-from back.app import email_service, models
-from back.app import main as app_main
+from app import email_service, models
+from app import main as app_main
 
 
 class TestPostVisitThankYouEmail(unittest.TestCase):
