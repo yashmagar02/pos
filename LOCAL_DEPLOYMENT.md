@@ -1,402 +1,284 @@
-# India POS — Local LAN Deployment Runbook
+# India POS - Local LAN Deployment Runbook
 
-**Version:** M7a implementation  
-**Branch:** `india-pos-development` (pinned commit `912b3df39`)  
-**Target:** Single-restaurant LAN deployment on Ubuntu 24.04 LTS
+**Status:** M7b hardening implemented; clean-Ubuntu and separate-LAN-client acceptance
+runs are **not yet performed** (see `M7B_ACCEPTANCE_TEST_REPORT.md` for labels).
+**Branch:** `india-pos-development`.
+**Target:** one restaurant, one server on the restaurant LAN, Ubuntu 24.04 LTS.
 
----
+All commands run from the project root (`/opt/pos`). After installation, run the
+lifecycle scripts as the operator user that owns `/opt/pos` and is in the `docker`
+group (the installer adds `SUDO_USER` to that group; log out and back in once).
+`sudo ./install-local.sh` is the only step that requires root.
 
-## Overview
-
-This runbook covers the complete lifecycle of a local LAN deployment of India POS:
-
-1. **Fresh installation** — `./install-local.sh`
-2. **Daily operations** — `./start-local.sh`, `./stop-local.sh`
-3. **Updates** — `./update-local.sh`
-4. **Health checks** — `./health-check-local.sh`
-
-All scripts must be run from the project root (`/opt/pos`).
+All commands below assume that user; if the group change is not active yet, prefix
+with `sudo`.
 
 ---
 
-## Prerequisites
+## 1. What this deployment is
 
-### Hardware
-- **Server:** Ubuntu 24.04 LTS, 4+ cores, 8+ GB RAM, 256+ GB NVMe SSD
-- **Network:** Managed switch, Wi-Fi AP, Cat6 cabling
-- **Printers:** Epson TM-T88VII (kitchen, 80mm) + TM-m30III (receipt, 58mm) — Ethernet JetDirect :9100
-- **UPS:** APC BX1600C-IN (1600VA) with USB signaling
-- **Terminals:** 2+ (tablet + stand / touch AIO)
+- One Docker Compose stack: PostgreSQL, Redis, FastAPI backend, WebSocket bridge,
+  Angular frontend served by nginx, HAProxy, print agent.
+- `PRODUCTION=true` and `PRODUCT_EDITION=india`: placeholder secrets refuse boot,
+  `/docs` and `/openapi.json` are disabled, platform/SaaS routes are absent.
+- Only HAProxy publishes ports. PostgreSQL and Redis are not published.
+- The server is authoritative. WAN is optional; see section 11 for what is still
+  external.
 
-### Software
-- Docker 24+ + Docker Compose plugin v2
-- mkcert (for local TLS)
-- Git
+### Networks and volumes (created automatically)
+
+| Name | Type | Purpose |
+|------|------|---------|
+| `pos2_net` | bridge, name fixed in base Compose | app services |
+| `pos-network` | bridge | print agent + HAProxy (printer reachability) |
+| `pos_pos_pgdata` | volume | PostgreSQL data (Compose project prefix) |
+
+A fresh machine needs no manual `docker network create` or `docker volume create`.
+Do not mark these as `external:` in an overlay.
 
 ---
 
-## Installation
+## 2. Prerequisites
 
-### 1. Prepare Server
+- Ubuntu 24.04 LTS, 4+ cores, 8+ GB RAM, 256+ GB SSD.
+- Internet access for the install (Docker, git, mkcert, images). Offline install is
+  not implemented (see acceptance report).
+- Routers/switch: stable LAN, DHCP reservation for the server.
+- A hostname used by terminals, default `pos.local`.
+
+The installer installs Docker Engine, Compose v2, `mkcert`, `age`, `curl`, `python3`
+when missing. It must run as root.
+
+---
+
+## 3. Fresh installation (the only supported procedure)
+
 ```bash
-# On fresh Ubuntu 24.04
-apt update && apt install -y git curl gnupg2
-```
-
-### 2. Run Installer
-```bash
+sudo apt update && sudo apt install -y git
 git clone https://github.com/yashmagar02/pos.git /opt/pos
 cd /opt/pos
-./install-local.sh
+
+# Optional but recommended for production: pin a tag or commit.
+# POS_INSTALL_REF=v1.0.0-india sudo -E ./install-local.sh
+sudo ./install-local.sh
 ```
 
-The installer will:
-- Install Docker, Docker Compose, mkcert
-- Clone repo at pinned commit (`912b3df39`)
-- Create `config.env` from template — **you must edit it**
-- Generate TLS certs with `mkcert` for `pos.local`
-- Create Docker networks (`pos2_net`, `pos-network`)
-- Build and start all services
-- Run database migrations
-- Verify API, frontend, and print agent
+The installer performs, in order:
 
-### 3. Post-Install Configuration
-After `install-local.sh` completes:
+1. Prerequisite checks and installation.
+2. `git fetch`, then checkout of `POS_INSTALL_REF`
+   (default `origin/india-pos-development`; **pin a tag/SHA for real installations**).
+3. `config.env` creation from `config.env.local.example` with freshly generated
+   `SECRET_KEY`, `REFRESH_SECRET_KEY`, and `POSTGRES_PASSWORD` (mode 600).
+   It refuses to overwrite an existing `config.env`.
+4. TLS certificate for `pos.local`, `*.pos.local`, `haproxy`, the detected LAN IP,
+   `127.0.0.1`, `localhost`, written to `certs/pos.local.pem` +
+   `certs/pos.local-key.pem`. The mkcert root CA is copied to `certs/rootCA.pem`
+   for terminal trust.
+5. Image build.
+6. `db` + `redis` start, wait for PostgreSQL readiness, `python -m app.migrate`.
+7. Full stack start and health verification (API, frontend, database).
 
-1. **Register first owner:** Open `https://pos.local/register`
-2. **Create print agent:** Settings → Printing → Create Agent → copy token
-3. **Update config.env:** Add `PRINT_AGENT_TOKEN`, verify printer IPs
-3. **Restart print agent:**
-   ```bash
-   docker compose -f docker-compose.yml -f docker-compose.local.yml restart print-agent
-   ```
-4. **Configure printers:** Settings → Printing → Test Kitchen / Test Receipt
+If any critical verification fails, the installer exits non-zero.
+
+### Post-install
+
+1. Point `pos.local` at the server LAN IP in the router DNS (or `/etc/hosts` on
+   each terminal).
+2. Install `certs/rootCA.pem` as a trusted root CA on every terminal (section 5).
+3. Open `https://pos.local/register` and create the first owner account.
+4. Settings -> Printing -> Create Agent; paste the token into `config.env`
+   (`sudoedit config.env`), then `./start-local.sh`.
+5. Settings -> Printing -> set printer IPs and run Test Receipt / Test Kitchen.
 
 ---
 
-## Daily Operations
+## 4. Configuration (`config.env`)
 
-### Start Services
-```bash
-./start-local.sh
-```
-- Verifies config and certificates
-- Starts all containers
-- Runs migrations
-- Verifies API and frontend health
+`config.env` is git-ignored, mounted read-only into the backend and ws-bridge,
+and read by Compose via `--env-file`. The backend runs as `DOCKER_UID:DOCKER_GID`
+(default 1000:1000), so the installer chowns `config.env` and `back/uploads` to
+that ID.
 
-### Stop Services
-```bash
-./stop-local.sh
-```
-Graceful shutdown with 60s timeout.
+| Variable | Required | Meaning |
+|----------|----------|---------|
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | yes | Database credentials; Compose passes them to the backend as `DB_*` |
+| `SECRET_KEY`, `REFRESH_SECRET_KEY` | yes | JWT signing keys; generated by installer; distinct values |
+| `PRODUCTION` | yes | must be `true` for a restaurant install |
+| `ENABLE_API_DOCS` | no | must stay `false`; docs are off when production |
+| `PRODUCT_EDITION` | yes | `india` |
+| `CORS_ORIGINS` | yes | exact origins, default `https://pos.local,https://localhost,https://127.0.0.1` |
+| `API_URL`, `WS_URL` | yes | `/api`, `/ws` (relative through HAProxy) |
+| `DOCKER_UID`, `DOCKER_GID` | yes | container user ID for file ownership |
+| `PRINT_AGENT_TOKEN` | after setup | from Settings -> Printing |
+| `KITCHEN_PRINTER_HOST`, `RECEIPT_PRINTER_HOST`, `BAR_PRINTER_HOST` | after setup | printer LAN IPs |
+| `AGE_PUBLIC_KEY` | strongly recommended | age public key for encrypted update backups |
 
-### View Logs
-```bash
-# All services
-docker compose -f docker-compose.yml -f docker-compose.local.yml logs -f
-
-# Specific service
-docker compose -f docker-compose.yml -f docker-compose.local.yml logs -f back
-docker compose -f docker-compose.yml -f docker-compose.local.yml logs -f print-agent
-```
+Never put real secrets in documentation, tickets, or commits. `config.env` and
+`certs/*` are ignored by git.
 
 ---
 
-## Updates
+## 5. TLS and client trust
+
+Files:
+
+- `certs/pos.local.pem` - certificate (public)
+- `certs/pos.local-key.pem` - private key, mode 600
+- `certs/rootCA.pem` - mkcert root CA, public; distribute to terminals
+
+HAProxy reads `/certs/pos.local.pem`, which contains the private key. Do not chmod
+the key world-readable to "fix" a permission error; keep it root-only.
+
+Terminal trust, once per device:
+
+| Platform | Procedure |
+|----------|-----------|
+| Windows | Install `rootCA.pem` -> Local Machine -> Trusted Root Certification Authorities |
+| macOS | Keychain Access -> System -> import `rootCA.pem` -> Always Trust |
+| Linux/Chrome | Settings -> Privacy and security -> Manage certificates -> Authorities -> Import |
+| Android | Settings -> Security -> Encryption & credentials -> Install a certificate -> CA certificate |
+| iOS/iPadOS | AirDrop `rootCA.pem` -> Settings -> General -> VPN & Device Management -> Install -> Certificate Trust Settings -> enable |
+
+Verify from a terminal:
+
+```bash
+curl https://pos.local/api/health      # no -k; must return {"status":"ok",...}
+```
+
+If the server LAN IP changes, delete `certs/pos.local*.pem` and re-run
+`sudo ./install-local.sh`. Client trust for the CA does not change.
+
+---
+
+## 6. Daily operations
+
+```bash
+./start-local.sh      # start db/redis, migrate, start stack, verify
+./stop-local.sh       # graceful stop; volumes preserved
+./health-check-local.sh   # non-zero exit on any critical failure
+docker compose --env-file config.env -f docker-compose.yml -f docker-compose.local.yml logs -f
+```
+
+`stop-local.sh` never removes volumes. `docker compose ... down -v` **deletes the
+database volume** (data loss) and is not a restart command.
+
+---
+
+## 7. Updates, backup, and recovery
 
 ```bash
 ./update-local.sh
 ```
-- Fetches latest changes
-- Prompts for target commit/tag (default: latest `india-pos-development`)
-- Rebuilds images
-- Runs migrations
-- Restarts services
-- Verifies health
 
-**Always use pinned commits/tags for production.** Never run on a moving branch.
+Behaviour:
 
----
+1. Refuses to run with uncommitted changes.
+2. Records the current commit and validates the requested target commit/tag.
+3. Takes a PostgreSQL backup under `backups/` **before** any migration:
+   - encrypted with `age` when `AGE_PUBLIC_KEY` is set and `age` is installed;
+   - otherwise an unencrypted mode-600 dump with a loud warning.
+   - If the backup fails, the update aborts.
+4. Checks out the target commit, rebuilds images.
+5. Starts db/redis, waits for readiness, runs migrations, starts the stack.
+6. Verifies `/api/health`; writes `backups/last-deploy.txt`.
 
-## Health Checks
+If verification fails, the script returns the **code** to the previous commit and
+rebuilds. It does **not** roll back the database: migrations are not assumed
+reversible. The recovery steps and restore commands are printed, and the backup
+path is preserved. Never delete volumes to recover.
+
+### Restore drill (manual, required before go-live)
 
 ```bash
-./health-check-local.sh
+# On the server, with the offsite private key mounted/copied temporarily:
+age -d -i /path/offsite-age-key.txt backups/pos_pre_update_....sql.age \
+  | docker compose --env-file config.env -f docker-compose.yml -f docker-compose.local.yml \
+      exec -T db psql -U "$(sed -n 's/^POSTGRES_USER=//p' config.env)" \
+                      -d "$(sed -n 's/^POSTGRES_DB=//p' config.env)"
 ```
 
-Checks:
-- Service container status
-- API health (`/api/health`)
-- Frontend load
-- Database connectivity & size
-- Redis connectivity
-- Print agent status
-- Disk & memory usage
-- Docker image versions
+The decryption key must stay offsite; the public key in `config.env` cannot
+decrypt. A successful backup file is not evidence of a successful restore - run
+this drill on a copy before trusting backups.
 
-Run manually or via cron:
+Availability: current RPO is the last manual/update backup. **Point-in-time
+recovery (WAL-G/PITR) is not implemented and is not claimed.**
+
+---
+
+## 8. Ports, exposure, and firewall
+
+| Service | Port | Reachable from |
+|---------|------|----------------|
+| HAProxy | 80 (redirect), 443 | restaurant LAN |
+| Frontend nginx | 80 (container only) | `pos2_net` |
+| Backend | 8020 (container only) | `pos2_net` |
+| WebSocket bridge | 8021 (container only) | `pos2_net` |
+| PostgreSQL | 5432 (container only) | `pos2_net` |
+| Redis | 6379 (container only) | `pos2_net` |
+| Printers | 9100 | print-agent container -> LAN |
+
+Server firewall:
+
+- allow LAN -> 443 and 80
+- allow print-agent -> printer 9100 (outbound)
+- allow optional outbound 443 for updates/backups
+- no inbound Internet -> server
+
+`./health-check-local.sh` fails if PostgreSQL or Redis is published outside Docker.
+
+---
+
+## 9. Print agent
+
+- Runs on `pos-network`, calls `https://haproxy/api` and verifies HAProxy's
+  certificate using `certs/rootCA.pem` via `SSL_CERT_FILE`.
+- Reaches printers by LAN IP on port 9100; no host networking.
+- If the printer is on a different VLAN/subnet, routing/firewall must allow the
+  Docker bridge range to reach it.
+- ESC/POS output for Epson TM-T88VII and TM-m30III is designed but **not tested on
+  hardware**. Devanagari raster printing is **not implemented/tested**.
+
+---
+
+## 10. Printer and hardware assumptions
+
+See `M7_HARDWARE_AND_NETWORK_REQUIREMENTS.md`. No hardware has been purchased or
+tested. UPS/NUT configuration is documented, not configured or validated on a
+real UPS.
+
+---
+
+## 11. Known limitations and external dependencies
+
+- **Offline/WAN-down operation:** core billing uses the local server, but no
+  WAN-disabled end-to-end test has been run. External calls (SMTP, online payments,
+  updates) remain external. Do not claim verified offline capability.
+- **Clean Ubuntu install:** not yet executed; Docker was unavailable on the
+  development host used for M7b.
+- **Separate LAN client:** not yet executed; no second physical device or trust
+  store was available.
+- **PITR / WAL archiving:** not implemented.
+- **Razorpay / online payments:** not implemented.
+- **GST production activation:** blocked pending CA answers; nothing in this
+  deployment activates GST.
+- **Marketing/SaaS surfaces:** absent by design in the India edition.
+
+---
+
+## 12. Troubleshooting quick checks
+
 ```bash
-# Every 5 minutes
-*/5 * * * * /opt/pos/health-check-local.sh >> /var/log/pos-health.log 2>&1
+docker compose --env-file config.env -f docker-compose.yml -f docker-compose.local.yml ps
+docker compose --env-file config.env -f docker-compose.yml -f docker-compose.local.yml logs --tail=100 back
+docker compose --env-file config.env -f docker-compose.yml -f docker-compose.local.yml logs --tail=100 haproxy
 ```
 
----
-
-## Configuration Reference
-
-### `config.env` (Required)
-| Variable | Description | Example |
-|----------|-------------|---------|
-| `SECRET_KEY` | JWT signing key (32+ chars) | `python3 -c "import secrets; print(secrets.token_urlsafe(32))"` |
-| `REFRESH_SECRET_KEY` | Refresh token key (different from SECRET_KEY) | `python3 -c "import secrets; print(secrets.token_urlsafe(32))"` |
-| `PRINT_AGENT_TOKEN` | From Settings → Printing → Create Agent | `abc123...` |
-| `KITCHEN_PRINTER_HOST` | Kitchen printer LAN IP | `192.168.10.50` |
-| `RECEIPT_PRINTER_HOST` | Receipt printer LAN IP | `192.168.10.51` |
-| `PRODUCT_EDITION` | Must be `india` | `india` |
-
-### Optional
-| Variable | Description |
-|----------|-------------|
-| `SMTP_*` | Email for reservations |
-| `STRIPE_*` | Online payments |
-| `AGE_PUBLIC_KEY` | Backup encryption |
-
----
-
-## TLS Certificates
-
-### Generate
-```bash
-mkcert -install
-mkcert pos.local "*.pos.local" 192.168.10.10 127.0.0.1 localhost
-mkdir -p certs
-cp pos.local+*.pem certs/
-```
-
-### Client Trust
-Each terminal device must trust the mkcert CA:
-
-| Platform | Procedure |
-|----------|-----------|
-| **Windows** | Copy `rootCA.pem` → Install Certificate → Local Machine → Trusted Root CAs |
-| **macOS** | Keychain Access → System → Always Trust |
-| **Linux (Chrome)** | Settings → Certificates → Authorities → Import |
-| **Android** | Settings → Security → Install CA Certificate |
-| **iOS** | AirDrop `.pem` → Settings → VPN & Device Management → Trust |
-
-Verify: `curl https://pos.local/api/health` (no `-k` flag)
-
----
-
-## Network Architecture
-
-```
-                    RESTAURANT LAN
-             (No Internet Required for Core Workflow)
-                          |
-              +-----------+-----------+
-              |                       |
-       Main POS Server          Wi-Fi / Ethernet
-              |                       |
-      +-------+-------+          +----+----+
-      |       |       |          |         |
-   Angular  FastAPI PostgreSQL  POS 2    POS 3
-      |       |       |          |         |
-      +-------+-------+          +---------+
-              |
-       Redis + WebSocket
-              |
-         Print Agent
-              |
-       Thermal Printers
-       Kitchen / Receipt
-```
-
-**Services & Ports (Internal):**
-| Service | Port | Purpose |
-|---------|------|---------|
-| HAProxy | 443/80 | TLS termination, routing |
-| Frontend | 80 | Angular (via HAProxy) |
-| Backend | 8020 | FastAPI (via HAProxy /api) |
-| WS Bridge | 8021 | WebSocket (via HAProxy /ws) |
-| PostgreSQL | 5432 | Internal only |
-| Redis | 6379 | Internal only |
-| Print Agent | — | Polls HAProxy /api, prints to :9100 |
-
-**Firewall:**
-- LAN → Server: 443 (HTTPS), 80 (redirect)
-- Print Agent → Printers: 9100 (TCP)
-- Server → Internet: 443 (optional, for Razorpay/backups)
-- **No inbound Internet → Server**
-
----
-
-## Print Agent
-
-### Configuration
-In `config.env`:
-```env
-PRINT_AGENT_TOKEN=your-token-from-settings
-KITCHEN_PRINTER_HOST=192.168.10.50
-RECEIPT_PRINTER_HOST=192.168.10.51
-```
-
-### Test Print
-Settings → Printing → Test Kitchen / Test Receipt / Test Bar
-
-### Dry Run (No Printer)
-```env
-PRINT_AGENT_DRY_RUN=1
-```
-Writes output to `tmp/print-agent-last.bin` for inspection.
-
-### Protocols
-- **ESC/POS** (default): Thermal printers (Epson TM-T88VII, TM-m30III)
-- **Plain text**: Office printers (HP ENVY, etc.) — configure in Settings → Printing
-
----
-
-## Backup & Restore
-
-### Backup (Daily Cron)
-```bash
-# /etc/cron.d/pos-backup
-0 2 * * * root /opt/pos/backup-local.sh >> /var/log/pos-backup.log 2>&1
-```
-
-### Restore
-```bash
-# List backups
-ls -la /backup/pos_*.sql.age
-
-# Restore latest
-age -d -i /root/backup-age-key.txt -o /tmp/restore.sql /backup/pos_2026-12-08.sql.age
-docker compose -f docker-compose.yml -f docker-compose.local.yml exec -T db psql -U pos pos < /tmp/restore.sql
-rm /tmp/restore.sql
-```
-
-**RPO:** ≤24 hours (daily snapshot)  
-**RTO:** 15-30 minutes
-
-**Note:** Point-in-time recovery (WAL-G) is NOT YET IMPLEMENTED (target: M10).
-
----
-
-## Offline Operation
-
-### Features Working Without Internet
-- ✅ Login, billing, cash settlement
-- ✅ Kitchen display, KOT printing
-- ✅ Inventory, customers, reports
-- ✅ Thermal receipt printing
-- ✅ Manual UPI recording (staff verifies in merchant app)
-- ✅ Local backups to USB
-
-### Features Requiring Internet
-- ❌ Razorpay live payments
-- ❌ Cloud backup upload
-- ❌ Email (SMTP)
-- ❌ WhatsApp notifications
-- ❌ Remote access/monitoring
-- ❌ Software updates
-
-### Offline UX
-- Frontend shows "LAN Mode" banner (non-blocking)
-- Razorpay buttons hidden with tooltip
-- Print agent continues polling local HAProxy
-
----
-
-## Troubleshooting
-
-### API Returns 503
-```bash
-# Check backend logs
-docker compose -f docker-compose.yml -f docker-compose.local.yml logs back
-
-# Common causes:
-# - Database not ready (wait for health check)
-# - SECRET_KEY mismatch between back and ws-bridge
-# - Pool exhausted (check DB_POOL_SIZE)
-```
-
-### Print Agent Offline
-```bash
-# Check agent logs
-docker compose -f docker-compose.yml -f docker-compose.local.yml logs print-agent
-
-# Verify:
-# - PRINT_AGENT_TOKEN matches Settings → Printing
-# - Printer IPs reachable from container (ping from container)
-# - HAProxy reachable at http://haproxy/api
-```
-
-### TLS Certificate Errors
-```bash
-# Regenerate
-mkcert -install
-mkcert pos.local "*.pos.local" 192.168.10.10
-cp pos.local+*.pem certs/
-docker compose -f docker-compose.yml -f docker-compose.local.yml restart haproxy
-```
-
-### Database Connection Issues
-```bash
-# Check PostgreSQL logs
-docker compose -f docker-compose.yml -f docker-compose.local.yml logs db
-
-# Verify connectivity
-docker compose -f docker-compose.yml -f docker-compose.local.yml exec db pg_isready -U pos -d pos
-```
-
----
-
-## Verification Checklist (Post-Install)
-
-| Check | Command | Expected |
-|-------|---------|----------|
-| API Health | `curl -sk https://pos.local/api/health` | `{"status":"ok"}` |
-| Frontend | `curl -sk https://pos.local/` | Contains "India POS" |
-| Print Agent | `curl -sk https://pos.local/api/print-jobs/status` | `agent_online: true` |
-| Database | `docker compose ... exec db pg_isready -U pos -d pos` | `accepting connections` |
-| Redis | `docker compose ... exec redis redis-cli ping` | `PONG` |
-| Print Test | Settings → Printing → Test Receipt | Prints correctly |
-| Kitchen Test | Settings → Printing → Test Kitchen | Prints correctly |
-
----
-
-## Known Limitations (M7a)
-
-| Limitation | Status | Target |
-|------------|--------|--------|
-| WAL-G / PITR backup | Not implemented | M10 |
-| Devanagari on thermal printer | Untested on hardware | M8 validation |
-| Automated cert renewal | Manual (mkcert ~2.5 yr) | Future |
-| Multi-terminal sync | Not implemented | Future |
-| Cash drawer integration | ESC/POS kick command only | M8 |
-
----
-
-## Support
-
-- **Logs:** `docker compose -f docker-compose.yml -f docker-compose.local.yml logs -f [service]`
-- **Shell access:** `docker compose ... exec back bash`
-- **Database:** `docker compose ... exec db psql -U pos pos`
-- **Documentation:** `docs/architecture/india-pos/`
-
----
-
-## Next Milestones
-
-| Milestone | Description | Dependencies |
-|-----------|-------------|--------------|
-| **M8** | LAN printing & hardware integration | Physical printer test |
-| **M9** | Restaurant onboarding wizard | M7 complete |
-| **M3** | GST data model & calculator | CA approvals (GST-01..08) |
-
----
-
-**End of Runbook**
-
-*Generated from M7a implementation on branch `india-pos-development` commit `912b3df39`.*
+| Symptom | Check |
+|---------|-------|
+| 502/503 from HAProxy | backend health: `logs haproxy`, `ps`; migrations completed? |
+| TLS error in browser | `certs/rootCA.pem` installed on the client; SAN contains the host used |
+| `PRODUCTION refuses placeholder secrets` | regenerate `config.env` with the installer |
+| Print agent offline | token in `config.env`; `logs print-agent`; printer IP reachable from container |
+| Login works, API 500 | `logs back`; DB credentials match `POSTGRES_*` |

@@ -1,6 +1,8 @@
 # India POS - Implementation Roadmap
 
-**Status:** Phase 1 planning baseline. No milestone started.
+**Status:** Phase 1 planning baseline; M1, M2a, M2b, M3 readiness, M7 discovery,
+M7a and M7b (implementation) delivered. M7b runtime acceptance is not yet executed
+(see `M7B_ACCEPTANCE_TEST_REPORT.md`).
 **Companion:** `PRODUCT_REQUIREMENTS.md`, `SYSTEM_ARCHITECTURE.md`, `SECURITY_THREAT_MODEL.md`
 
 ---
@@ -173,6 +175,14 @@ M2 has two sub-steps. Only the typography sub-step depends on M1.
 | **Complexity** | L |
 
 ### M7 - LAN deployment profile and secure bootstrap
+
+M7 is split into two implementation steps plus a runtime acceptance gate:
+
+| Sub-step | Scope | Status |
+|----------|-------|--------|
+| **M7a** Local deployment foundation | `docker-compose.local.yml`, TLS, lifecycle scripts, runbook | Delivered (`5a37fc48c`) |
+| **M7b** Hardening | Correct installer/env/network/TLS/health defects, safe update + backup/rollback, traceability | Delivered (implementation); acceptance below |
+| **M7b acceptance** | Clean Ubuntu 24.04 install + separate LAN client + WAN-down + restore drill | **Not tested** (no Docker host, no second device) |
 
 | Field | Content |
 |-------|---------|

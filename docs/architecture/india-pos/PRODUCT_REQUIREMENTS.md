@@ -199,10 +199,10 @@ Legend for **State**: `exists` = verified in current code, `partial` = exists bu
 | ID | Requirement | State | Current evidence | Target |
 |----|-------------|-------|------------------|--------|
 | FR-OPS-01 | First-run wizard creates the restaurant, owner account, GST identity, and printer setup | partial | SaaS signup and owner onboarding checklist exist | Local first-run wizard |
-| FR-OPS-02 | No default or placeholder secrets can reach a running installation | partial | `SECRET_KEY` default is `CHANGE_THIS_IN_PRODUCTION`; production gate exists | First-run generation and refusal to start |
-| FR-OPS-03 | Encrypted backup runs on a schedule and restore is documented and tested | partial | Deploy scripts exist; no documented restore drill | Backup service plus drill |
-| FR-OPS-04 | Application updates can be applied on the LAN without Internet, with rollback | partial | Docker images pulled from registry | Offline update bundle and rollback |
-| FR-OPS-05 | Health and diagnostics are available locally without cloud | partial | `/health`, `/docs`, logs | Local diagnostics page |
+| FR-OPS-02 | No default or placeholder secrets can reach a running installation | partial | `PRODUCTION=true` refuses placeholder JWT secrets; installer generates independent `SECRET_KEY`, `REFRESH_SECRET_KEY`, `POSTGRES_PASSWORD` | First-run generation plus boot gate verified on target host |
+| FR-OPS-03 | Encrypted backup runs on a schedule and restore is documented and tested | partial | `update-local.sh` takes an age-encrypted pre-migration dump; restore procedure documented; scheduled backup and drill still missing | Backup service plus restore drill |
+| FR-OPS-04 | Application updates can be applied on the LAN without Internet, with rollback | partial | `update-local.sh` validates target, backs up first, rolls code back on failure; offline update bundle still missing | Offline update bundle and tested rollback |
+| FR-OPS-05 | Health and diagnostics are available locally without cloud | partial | `health-check-local.sh` exits non-zero and checks API, frontend, DB, Redis, ports, print agent | Local diagnostics page |
 
 ### 4.12 Security and administration
 
@@ -211,8 +211,8 @@ Legend for **State**: `exists` = verified in current code, `partial` = exists bu
 | FR-SEC-01 | Every tenant-scoped query filters by tenant | exists | 50 tenant-scoped tables, `TenantMixin`; no RLS | Keep; evaluate RLS in ADR-0001 |
 | FR-SEC-02 | Role and permission enforcement on every mutating endpoint | exists | `permissions.py`, `require_permission` | Keep; audit new endpoints |
 | FR-SEC-03 | Staff 2FA optional, enforceable per tenant | exists | `require_staff_otp`, TOTP, passkeys | Keep; recommend for owner |
-| FR-SEC-04 | LAN exposure limited to intended hosts and ports | partial | HAProxy publishes app port | Firewall and TLS guidance |
-| FR-SEC-05 | Secrets encrypted at rest and never logged | partial | Secrets in DB and `config.env` | Encrypt provider secrets; redact logs |
+| FR-SEC-04 | LAN exposure limited to intended hosts and ports | partial | Local overlay publishes only HAProxy 80/443; DB and Redis unpublishable from the LAN | Firewall/TLS acceptance on a separate client |
+| FR-SEC-05 | Secrets encrypted at rest and never logged | partial | Secrets in mode-600 `config.env`, git-ignored; provider secrets in DB still unencrypted | Encrypt provider secrets; redact logs |
 | FR-SEC-06 | Webhook and callback inputs validated and replay-safe | new | No inbound provider webhooks | Signed, timestamped, deduplicated |
 
 ---
@@ -294,3 +294,13 @@ Each requirement maps to a milestone in `IMPLEMENTATION_ROADMAP.md`. Each archit
 | ADR-0008 | Integer paise and INR as the only pilot currency |
 | ADR-0009 | Print through server queue plus LAN delivery, not cloud polling |
 | ADR-0010 | Locale strategy for `en`, `hi`, `mr` |
+
+### 8.1 M7b implementation evidence
+
+| Item | Trace |
+|------|-------|
+| Local deployment runbook | `LOCAL_DEPLOYMENT.md` |
+| Hardening corrections | `M7B_HARDENING_REPORT.md` |
+| Runtime acceptance status | `M7B_ACCEPTANCE_TEST_REPORT.md` |
+| Pending production decisions | `PENDING_DECISIONS.md` |
+| Config generator test | `back/tests/test_local_config_generation.py` |
