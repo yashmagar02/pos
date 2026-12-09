@@ -51,17 +51,17 @@ function Write-Info($Message) { Write-Host "  $Message" }
 function Write-Step($Message) { Write-Host ""; Write-Host "=== $Message ===" }
 function Stop-WithError($Message) { Write-Host "  ERROR: $Message" -ForegroundColor Red; exit 1 }
 
+# `$args` (not a param block): PowerShell drops flags like `-d`/`-T`/`-U` when
+# they are captured as ValueFromRemainingArguments.
 function Invoke-Compose {
-    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$ComposeArgs)
-    & docker @ComposeSpec @ComposeArgs
+    & docker @ComposeSpec @args
     if ($LASTEXITCODE -ne 0) {
-        throw "docker compose $($ComposeArgs -join ' ') failed with exit code $LASTEXITCODE"
+        throw "docker compose $($args -join ' ') failed with exit code $LASTEXITCODE"
     }
 }
 
 function Invoke-ComposeQuiet {
-    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$ComposeArgs)
-    & docker @ComposeSpec @ComposeArgs 2>$null | Out-Null
+    & docker @ComposeSpec @args 2>$null | Out-Null
     return $LASTEXITCODE -eq 0
 }
 
@@ -271,10 +271,9 @@ function Invoke-Migrations {
 }
 
 function Invoke-Curl {
-    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$CurlArgs)
     $base = @('-sS', '--resolve', 'pos.local:443:127.0.0.1')
     if (Test-Path certs/rootCA.pem) { $base += @('--cacert', 'certs/rootCA.pem') } else { $base += '-k' }
-    $output = & curl.exe @base @CurlArgs 2>$null
+    $output = & curl.exe @base @args 2>$null
     return @{ Output = ($output -join "`n"); Code = $LASTEXITCODE }
 }
 
