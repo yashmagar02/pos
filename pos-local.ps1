@@ -126,16 +126,29 @@ function Invoke-OpenSsl {
 
 function Test-Certificate {
     if (-not (Test-Path certs/pos.local.pem) -or -not (Test-Path certs/pos.local-key.pem)) { return $false }
-    $certPub = Invoke-OpenSsl x509 -in /certs/pos.local.pem -noout -pubkey
-    $keyPub = Invoke-OpenSsl pkey -in /certs/pos.local-key.pem -pubout
+    $certPub = Invoke-OpenSsl @('x509', '-in', '/certs/pos.local.pem', '-noout', '-pubkey')
+    $keyPub = Invoke-OpenSsl @('pkey', '-in', '/certs/pos.local-key.pem', '-pubout')
     if (-not $certPub -or -not $keyPub) { return $false }
     if (($certPub -join "`n") -ne ($keyPub -join "`n")) { return $false }
 
-    $san = Invoke-OpenSsl x509 -in /certs/pos.local.pem -noout -ext subjectAltName
+    $san = Invoke-OpenSsl @('x509', '-in', '/certs/pos.local.pem', '-noout', '-ext', 'subjectAltName')
     if (($san -join ' ') -notmatch 'DNS:pos\.local') { return $false }
     $ip = Get-LanIp
     if ($ip -and ($san -join ' ') -notmatch [regex]::Escape("IP Address:$ip")) { return $false }
     return $true
+}
+
+function New-CertBundle {
+    if (-not (Test-Path certs/pos.local.pem) -or -not (Test-Path certs/pos.local-key.pem)) {
+        Stop-WithError 'Certificate files missing; cannot build the HAProxy TLS bundle.'
+    }
+    $cert = [System.IO.File]::ReadAllBytes((Join-Path $Root 'certs/pos.local.pem'))
+    $key = [System.IO.File]::ReadAllBytes((Join-Path $Root 'certs/pos.local-key.pem'))
+    $bundle = New-Object byte[] ($cert.Length + 1 + $key.Length)
+    [Array]::Copy($cert, 0, $bundle, 0, $cert.Length)
+    $bundle[$cert.Length] = 10
+    [Array]::Copy($key, 0, $bundle, $cert.Length + 1, $key.Length)
+    [System.IO.File]::WriteAllBytes((Join-Path $Root 'certs/pos.local-bundle.pem'), $bundle)
 }
 
 function New-LocalCerts {
@@ -192,28 +205,24 @@ rm -f pos.local.csr rootCA.srl ca.srl
     if ($LASTEXITCODE -ne 0) { Stop-WithError 'Certificate generation failed (container image missing or OpenSSL error).' }
 
     # HAProxy expects certificate + matching private key in one PEM (`crt`).
-    $cert = [System.IO.File]::ReadAllBytes((Join-Path $Root 'certs/pos.local.pem'))
-    $key = [System.IO.File]::ReadAllBytes((Join-Path $Root 'certs/pos.local-key.pem'))
-    $bundle = New-Object byte[] ($cert.Length + 1 + $key.Length)
-    [Array]::Copy($cert, 0, $bundle, 0, $cert.Length)
-    $bundle[$cert.Length] = 10
-    [Array]::Copy($key, 0, $bundle, $cert.Length + 1, $key.Length)
-    [System.IO.File]::WriteAllBytes((Join-Path $Root 'certs/pos.local-bundle.pem'), $bundle)
+    New-CertBundle
 
     if (-not (Test-Certificate)) { Stop-WithError 'Generated certificate failed validation.' }
     Write-Info "Certificate: certs\pos.local.pem (SAN: pos.local, *.pos.local, haproxy, $ip, 127.0.0.1, localhost)"
     Write-Info 'Keep certs\ca-key.pem private; distribute only certs\rootCA.pem to devices.'
 }
 
-function Test-HttpsBundle {
-    $image = Get-BackendImage
+function Test-HaproxyConfig {
+    $images = & docker compose --env-file config.env -f docker-compose.yml -f docker-compose.local.yml config --images 2>$null
+    $image = $images | Where-Object { $_ -match 'haproxy' } | Select-Object -First 1
+    if (-not $image) { $image = 'haproxy:2.8-alpine' }
     & docker run --rm `
         --add-host pos-back:127.0.0.1 `
         --add-host pos-ws-bridge:127.0.0.1 `
         --add-host pos-front:127.0.0.1 `
         -v "${Root}\haproxy\haproxy.local.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" `
         -v "${Root}\certs:/certs:ro" `
-        --entrypoint haproxy $image -c -f /usr/local/etc/haproxy/haproxy.cfg *> $null
+        $image.Trim() haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg *> $null
     return $LASTEXITCODE -eq 0
 }
 
@@ -400,8 +409,13 @@ function Invoke-Install {
     Build-Images
 
     Write-Step 'Setting up local TLS certificates'
-    if (Test-Certificate) { Write-Info 'Certificate already exists and matches this host; keeping it.' }
+    if (Test-Certificate) {
+        Write-Info 'Certificate already exists and matches this host; keeping it.'
+        if (-not (Test-Path certs/pos.local-bundle.pem)) { New-CertBundle }
+    }
     else { New-LocalCerts }
+
+    if (-not (Test-HaproxyConfig)) { Stop-WithError 'HAProxy rejected the configuration or the TLS bundle.' }
 
     Write-Step 'Starting database and cache'
     Start-DataServices
