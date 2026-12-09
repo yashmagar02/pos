@@ -12,28 +12,16 @@ _repo_root = os.path.dirname(_back_dir)
 if _repo_root and os.path.basename(_back_dir) == "back" and _repo_root not in sys.path:
     sys.path.insert(0, _repo_root)
 
-try:
-    from back.app import models
-    from back.app.messages import reservation_transactional_lang
-    from back.app.reservation_email_template import (
-        ALLOWED_PLACEHOLDERS,
-        build_value_maps,
-        normalize_confirmation_html_fragment,
-        render_confirmation_email,
-        render_html_body,
-        render_plain_body,
-    )
-except ImportError:
-    from app import models
-    from app.messages import reservation_transactional_lang
-    from app.reservation_email_template import (
-        ALLOWED_PLACEHOLDERS,
-        build_value_maps,
-        normalize_confirmation_html_fragment,
-        render_confirmation_email,
-        render_html_body,
-        render_plain_body,
-    )
+from back.app import models
+from back.app.messages import reservation_transactional_lang
+from back.app.reservation_email_template import (
+    ALLOWED_PLACEHOLDERS,
+    build_value_maps,
+    normalize_confirmation_html_fragment,
+    render_confirmation_email,
+    render_html_body,
+    render_plain_body,
+)
 
 
 def _tenant(**kwargs) -> models.Tenant:
