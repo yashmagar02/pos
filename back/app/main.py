@@ -19727,6 +19727,9 @@ def create_payment_intent(
             detail="Crypto payments are not enabled for this restaurant",
         )
 
+    # Import settings at function scope (needed for stripe_currency fallback in both crypto and non-crypto paths)
+    from app.settings import settings
+
     # Use tenant-specific Stripe keys, fallback to global config
     stripe_secret_key = tenant.stripe_secret_key or settings.stripe_secret_key
     if not stripe_secret_key:
@@ -19765,9 +19768,6 @@ def create_payment_intent(
             metadata["table_id"] = str(table.id)
         else:
             metadata["order_channel"] = models.OrderChannel.satisfecho_delivery.value
-
-        # Import settings at function scope (needed for stripe_currency fallback in both crypto and non-crypto paths)
-        from app.settings import settings
 
         # Check WAN connectivity before attempting external Stripe call
         # Only applies to online payments (not crypto which is handled differently)
