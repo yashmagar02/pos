@@ -1,219 +1,280 @@
 #!/bin/bash
-# One-time local LAN installation script for India POS
-# Run once on a fresh Ubuntu 24.04 server to prepare the environment.
+# India POS - one-time local LAN installation for a single restaurant.
+#
+# Tested target: Ubuntu 24.04 LTS, Docker Engine + Compose v2, mkcert.
+# Run from the repository root:
+#   git clone https://github.com/yashmagar02/pos.git /opt/pos
+#   cd /opt/pos && sudo ./install-local.sh
+#
+# The installer is idempotent for config and certificates: re-running it keeps
+# an existing config.env and existing certificate pair.
 
 set -euo pipefail
+
+cd "$(dirname "$0")"
+PROJECT_DIR="$(pwd)"
+# Installation target. Pin a release tag or commit SHA for production installs:
+#   POS_INSTALL_REF=v1.0.0-india ./install-local.sh
+POS_INSTALL_REF="${POS_INSTALL_REF:-origin/india-pos-development}"
+
+COMPOSE=(docker compose --env-file config.env -f docker-compose.yml -f docker-compose.local.yml)
+
+info() { echo "  $*"; }
+fail() { echo "  ERROR: $*" >&2; exit 1; }
 
 echo "=== India POS Local LAN Installation ==="
 echo ""
 
 # -----------------------------------------------------------------------------
-# 1. System requirements check
+# 1. Prerequisites
 # -----------------------------------------------------------------------------
 echo "[1/7] Checking system requirements..."
+if [[ $EUID -ne 0 ]]; then
+    fail "run with sudo: sudo ./install-local.sh"
+fi
 
-# Check Ubuntu version
 if ! grep -q "Ubuntu 24.04" /etc/os-release 2>/dev/null; then
-    echo "  WARNING: This script is tested on Ubuntu 24.04 LTS."
-    echo "  Your OS: $(grep PRETTY_NAME /etc/os-release | cut -d= -f2 | tr -d '\"')"
-    read -p "  Continue anyway? (y/N): " -n 1 -r
-    echo
-    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-        exit 1
-    fi
+    info "WARNING: this script is tested on Ubuntu 24.04 LTS only."
+    info "Detected: $(grep PRETTY_NAME /etc/os-release | cut -d= -f2 | tr -d '"')"
+    read -r -p "  Continue anyway? (y/N): " REPLY
+    [[ $REPLY =~ ^[Yy]$ ]] || exit 1
 fi
 
-# Check Docker
-if ! command -v docker &> /dev/null; then
-    echo "  Installing Docker..."
+if ! command -v docker >/dev/null 2>&1; then
+    info "Installing Docker Engine..."
     curl -fsSL https://get.docker.com | sh
-    usermod -aG docker "$USER"
-    echo "  Docker installed. You may need to log out and back in for group changes."
+    # Allow the invoking (non-root) user to run compose without sudo later.
+    usermod -aG docker "${SUDO_USER:-$USER}" || true
+    info "Added ${SUDO_USER:-$USER} to the docker group; log out and back in for it to apply."
 else
-    echo "  Docker: $(docker --version)"
+    info "Docker: $(docker --version)"
 fi
 
-# Check Docker Compose plugin
-if ! docker compose version &> /dev/null; then
-    echo "  Installing Docker Compose plugin..."
+if ! docker compose version >/dev/null 2>&1; then
+    info "Installing Docker Compose plugin..."
     apt-get update && apt-get install -y docker-compose-plugin
 else
-    echo "  Docker Compose: $(docker compose version)"
+    info "Compose: $(docker compose version)"
 fi
 
-# Check mkcert
-if ! command -v mkcert &> /dev/null; then
-    echo "  Installing mkcert..."
-    ARCH=$(uname -m)
-    if [[ "$ARCH" == "x86_64" ]]; then
-        MKCERT_URL="https://dl.filippo.io/mkcert/latest?for=linux/amd64"
-    elif [[ "$ARCH" == "aarch64" ]]; then
-        MKCERT_URL="https://dl.filippo.io/mkcert/latest?for=linux/arm64"
-    else
-        echo "  Unsupported architecture: $ARCH. Install mkcert manually."
-        exit 1
-    fi
+if ! command -v python3 >/dev/null 2>&1; then
+    info "Installing python3 (used for secret generation)..."
+    apt-get update && apt-get install -y python3
+fi
+
+if ! command -v curl >/dev/null 2>&1; then
+    apt-get update && apt-get install -y curl
+fi
+
+if ! command -v age >/dev/null 2>&1; then
+    info "Installing age (encrypted backups)..."
+    apt-get update && apt-get install -y age
+fi
+
+if ! command -v mkcert >/dev/null 2>&1; then
+    info "Installing mkcert..."
+    case "$(uname -m)" in
+        x86_64) MKCERT_URL="https://dl.filippo.io/mkcert/latest?for=linux/amd64" ;;
+        aarch64) MKCERT_URL="https://dl.filippo.io/mkcert/latest?for=linux/arm64" ;;
+        *) fail "unsupported architecture $(uname -m); install mkcert manually" ;;
+    esac
     curl -JLO "$MKCERT_URL"
     install mkcert-v*-linux-* /usr/local/bin/mkcert
     rm -f mkcert-v*-linux-*
-    echo "  mkcert installed."
 else
-    echo "  mkcert: $(mkcert -version 2>&1 | head -1)"
+    info "mkcert: $(mkcert -version 2>&1 | head -1)"
 fi
 
 # -----------------------------------------------------------------------------
-# 2. Project setup
+# 2. Pin the installation target
 # -----------------------------------------------------------------------------
 echo ""
-echo "[2/7] Setting up project directory..."
-
-REPO_URL="https://github.com/yashmagar02/pos.git"
-PROJECT_DIR="/opt/pos"
-
-if [[ -d "$PROJECT_DIR" ]]; then
-    echo "  Project directory exists. Updating..."
-    cd "$PROJECT_DIR"
-    git fetch origin
+echo "[2/7] Selecting installation target..."
+if [[ -d .git ]]; then
+    git fetch origin --tags
+    if ! git rev-parse --verify "$POS_INSTALL_REF^{commit}" >/dev/null 2>&1; then
+        fail "unknown install target '$POS_INSTALL_REF'. Use a tag or commit present on origin."
+    fi
+    if ! git show-ref --verify --quiet "refs/tags/$POS_INSTALL_REF" \
+            && [[ ! "$POS_INSTALL_REF" =~ ^[0-9a-f]{7,40}$ ]]; then
+        info "WARNING: installing a moving ref ($POS_INSTALL_REF)."
+        info "WARNING: set POS_INSTALL_REF to a release tag or commit SHA for production."
+    fi
+    info "Checking out $POS_INSTALL_REF"
+    git checkout --detach "$POS_INSTALL_REF"
+    info "Installed commit: $(git rev-parse HEAD)"
+    # Root checkout can leave root-owned files; hand the tree back to the operator
+    # so later non-root lifecycle scripts (docker group) can run git and compose.
+    if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+        chown -R "$SUDO_USER" "$PROJECT_DIR"
+    fi
 else
-    echo "  Cloning repository..."
-    git clone "$REPO_URL" "$PROJECT_DIR"
-    cd "$PROJECT_DIR"
+    info "Not a git checkout; using files in $PROJECT_DIR as-is."
 fi
 
-# Use pinned commit for reproducible installation
-PINNED_COMMIT="912b3df39"
-echo "  Checking out pinned commit: $PINNED_COMMIT"
-git fetch origin
-git checkout "$PINNED_COMMIT"
-
 # -----------------------------------------------------------------------------
-# 3. Configuration
+# 3. Configuration and secrets
 # -----------------------------------------------------------------------------
 echo ""
 echo "[3/7] Configuring environment..."
-
 if [[ ! -f config.env ]]; then
-    cp config.env.local.example config.env
-    echo "  Created config.env from template."
-    echo "  IMPORTANT: Edit config.env with your settings:"
-    echo "    - PRINT_AGENT_TOKEN (from Settings → Printing after first login)"
-    echo "    - KITCHEN_PRINTER_HOST, RECEIPT_PRINTER_HOST (your printer IPs)"
-    echo "    - SECRET_KEY, REFRESH_SECRET_KEY (generate with: python3 -c \"import secrets; print(secrets.token_urlsafe(32))\")"
-    read -p "  Press Enter to edit config.env now, or Ctrl+C to abort: "
-    ${EDITOR:-nano} config.env
+    python3 back/scripts/generate_local_config.py \
+        --template config.env.local.example --output config.env
 else
-    echo "  config.env already exists."
+    info "config.env already exists; keeping it."
+fi
+chmod 600 config.env
+# The backend container runs as DOCKER_UID/DOCKER_GID; it must read config.env
+# and write uploaded files. Root keeps the directory ownership.
+DOCKER_UID="$(sed -n 's/^DOCKER_UID=//p' config.env | head -1)"; DOCKER_UID="${DOCKER_UID:-1000}"
+DOCKER_GID="$(sed -n 's/^DOCKER_GID=//p' config.env | head -1)"; DOCKER_GID="${DOCKER_GID:-1000}"
+chown "$DOCKER_UID:$DOCKER_GID" config.env
+mkdir -p back/uploads
+chown -R "$DOCKER_UID:$DOCKER_GID" back/uploads
+
+# Refuse placeholder secrets: PRODUCTION=true means the app would not boot anyway.
+if grep -q '^SECRET_KEY=CHANGE_THIS' config.env || grep -q '^POSTGRES_PASSWORD=CHANGE_THIS' config.env; then
+    fail "config.env still contains placeholder secrets. Delete it and re-run the installer."
 fi
 
+read_env() { sed -n "s/^$1=//p" config.env | head -1; }
+
+info "IMPORTANT: edit config.env after installation for printers and SMTP."
+info "  (Do not put secrets in shell history; use: sudoedit config.env)"
+
 # -----------------------------------------------------------------------------
-# 4. TLS Certificates (mkcert)
+# 4. TLS certificate
 # -----------------------------------------------------------------------------
 echo ""
 echo "[4/7] Setting up local TLS certificates..."
+mkdir -p certs
+chmod 700 certs
 
-# Get LAN IP for SAN
-LAN_IP=$(ip route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')
-if [[ -z "$LAN_IP" ]]; then
-    LAN_IP="192.168.10.10"
-    echo "  Could not auto-detect LAN IP. Using default: $LAN_IP"
+LAN_IP="$(ip route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')"
+[[ -n "$LAN_IP" ]] || fail "could not detect the LAN IP; connect the server to the restaurant LAN first"
+info "Server LAN IP: $LAN_IP"
+
+if [[ -f certs/pos.local.pem && -f certs/pos.local-key.pem ]] \
+        && openssl x509 -in certs/pos.local.pem -noout -text 2>/dev/null | grep -q "DNS:haproxy"; then
+    info "Certificate already exists; keeping it."
+    info "If the server IP changed, delete certs/pos.local*.pem and re-run."
 else
-    echo "  Detected LAN IP: $LAN_IP"
-fi
-
-if [[ ! -f certs/pos.local.pem || ! -f certs/pos.local-key.pem ]]; then
-    echo "  Generating certificates for pos.local..."
+    info "Generating certificate (existing cert missing or without 'haproxy' SAN)..."
     mkcert -install
-    mkcert pos.local "*.pos.local" "$LAN_IP" 127.0.0.1 localhost
-    mkdir -p certs
-    cp pos.local+*.pem certs/
-    echo "  Certificates generated and copied to ./certs/"
-else
-    echo "  Certificates already exist."
+    mkcert \
+        -cert-file certs/pos.local.pem \
+        -key-file certs/pos.local-key.pem \
+        pos.local "*.pos.local" haproxy "$LAN_IP" 127.0.0.1 localhost
+    # Public CA certificate for terminal trust. Safe to copy to client devices.
+    cp "$(mkcert -CAROOT)/rootCA.pem" certs/rootCA.pem
+    chmod 644 certs/pos.local.pem certs/rootCA.pem
+    chmod 600 certs/pos.local-key.pem
+    info "Certificate written to certs/pos.local.pem (SAN: pos.local, *.pos.local, haproxy, $LAN_IP, 127.0.0.1, localhost)"
 fi
+# Keep the public CA available for terminal trust and the print-agent TLS check,
+# including on re-runs with an existing certificate.
+cp "$(mkcert -CAROOT)/rootCA.pem" certs/rootCA.pem
+chmod 644 certs/rootCA.pem
 
 # -----------------------------------------------------------------------------
-# 5. Network preparation
+# 5. Build
 # -----------------------------------------------------------------------------
 echo ""
-echo "[5/7] Preparing Docker networks..."
-
-# Create external network for print agent if not exists
-if ! docker network ls --format '{{.Name}}' | grep -q '^pos-network$'; then
-    docker network create pos-network --driver bridge
-    echo "  Created pos-network."
-else
-    echo "  pos-network already exists."
-fi
-
-# Create external network for main services if not exists
-if ! docker network ls --format '{{.Name}}' | grep -q '^pos2_net$'; then
-    docker network create pos2_net --driver bridge
-    echo "  Created pos2_net."
-else
-    echo "  pos2_net already exists."
-fi
+echo "[5/7] Building images..."
+"${COMPOSE[@]}" build --pull
 
 # -----------------------------------------------------------------------------
-# 6. Build and start
+# 6. Database first, then migrations, then the app
 # -----------------------------------------------------------------------------
 echo ""
-echo "[6/7] Building and starting services..."
+echo "[6/7] Starting database and applying migrations..."
+"${COMPOSE[@]}" up -d db redis
 
-# Build images
-docker compose -f docker-compose.yml -f docker-compose.local.yml build --pull
+POSTGRES_USER="$(read_env POSTGRES_USER)"
+POSTGRES_DB="$(read_env POSTGRES_DB)"
+POSTGRES_USER="${POSTGRES_USER:-pos}"
+POSTGRES_DB="${POSTGRES_DB:-pos}"
 
-# Start services
-docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
+for _ in $(seq 1 30); do
+    if "${COMPOSE[@]}" exec -T db pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 2
+done
+"${COMPOSE[@]}" exec -T db pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null \
+    || fail "PostgreSQL did not become ready. Check: ${COMPOSE[*]} logs db"
 
-# Wait for services to be healthy
-echo "  Waiting for services to be healthy..."
-sleep 10
+info "Running migrations..."
+"${COMPOSE[@]}" run --rm --no-deps back python -m app.migrate
 
-# Run migrations
-echo "  Running database migrations..."
-docker compose -f docker-compose.yml -f docker-compose.local.yml exec -T back python -m app.migrate
+info "Starting services..."
+"${COMPOSE[@]}" up -d
 
 # -----------------------------------------------------------------------------
 # 7. Verification
 # -----------------------------------------------------------------------------
 echo ""
 echo "[7/7] Verifying installation..."
-
-# Check API health
-if curl -sk https://pos.local/api/health | grep -q '"status":"ok"'; then
-    echo "  ✓ API health check passed"
+INSTALL_FAILED=0
+CURL=(curl -sS --resolve pos.local:443:127.0.0.1)
+if [[ -f certs/rootCA.pem ]]; then
+    CURL+=(--cacert certs/rootCA.pem)
 else
-    echo "  ✗ API health check failed"
-    echo "  Check logs: docker compose -f docker-compose.yml -f docker-compose.local.yml logs back"
+    CURL+=(-k)
+    info "WARNING: rootCA.pem missing; TLS verification skipped for checks."
 fi
 
-# Check HAProxy
-if curl -sk https://pos.local/ | grep -q "India POS"; then
-    echo "  ✓ Frontend accessible at https://pos.local"
+for i in $(seq 1 10); do
+    if "${CURL[@]}" https://pos.local/api/health 2>/dev/null | grep -q '"status":"ok"'; then
+        info "OK  API health"
+        break
+    fi
+    if [[ $i -eq 10 ]]; then
+        info "FAIL API health"
+        INSTALL_FAILED=1
+    else
+        sleep 3
+    fi
+done
+
+if [[ "$("${CURL[@]}" -o /dev/null -w '%{http_code}' https://pos.local/ 2>/dev/null)" == "200" ]]; then
+    info "OK  Frontend (HTTP 200)"
 else
-    echo "  ✗ Frontend check failed"
+    info "FAIL Frontend"
+    INSTALL_FAILED=1
 fi
 
-# Check print agent
-if curl -sk https://pos.local/api/print-jobs/status | grep -q "agent_online"; then
-    echo "  ✓ Print agent connected"
+if "${COMPOSE[@]}" exec -T db pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null 2>&1; then
+    info "OK  Database"
 else
-    echo "  ⚠ Print agent not yet online (create agent in Settings → Printing)"
+    info "FAIL Database"
+    INSTALL_FAILED=1
+fi
+
+if [[ -n "$(read_env PRINT_AGENT_TOKEN)" ]]; then
+    info "Print agent token configured; check Settings -> Printing for online status."
+else
+    info "WARN Print agent not configured yet (create it in Settings -> Printing)."
+fi
+
+if [[ $INSTALL_FAILED -ne 0 ]]; then
+    echo ""
+    echo "=== Installation completed with errors ==="
+    echo "Logs: ${COMPOSE[*]} logs"
+    exit 1
 fi
 
 echo ""
 echo "=== Installation Complete ==="
 echo ""
-echo "Access the POS at: https://pos.local"
-echo "  (Add 'pos.local' to /etc/hosts or router DNS pointing to this server's LAN IP)"
+echo "Server LAN IP : $LAN_IP"
+echo "POS URL       : https://pos.local"
+echo "1. Point 'pos.local' at $LAN_IP in the restaurant router DNS (or /etc/hosts on each terminal)."
+echo "2. Install certs/rootCA.pem as a trusted root CA on every terminal."
+echo "3. Open https://pos.local/register and create the first owner account."
+echo "4. Settings -> Printing -> Create Agent; paste the token into config.env and restart:"
+echo "   ${COMPOSE[*]} restart print-agent"
 echo ""
-echo "Next steps:"
-echo "  1. Open https://pos.local/register and create the first owner account"
-echo "  2. Go to Settings → Printing → Create Agent, copy token to config.env"
-echo "  3. Restart print agent: docker compose -f docker-compose.yml -f docker-compose.local.yml restart print-agent"
-echo "  4. Configure printers in Settings → Printing"
-echo "  5. Test print: Settings → Printing → Test Receipt / Test Kitchen"
-echo ""
-echo "Logs: docker compose -f docker-compose.yml -f docker-compose.local.yml logs -f"
-echo "Stop:  ./stop-local.sh"
-echo "Update: ./update-local.sh"
+echo "Health : ./health-check-local.sh"
+echo "Stop   : ./stop-local.sh"
+echo "Update : ./update-local.sh"
