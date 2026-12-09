@@ -1,9 +1,11 @@
 # India POS - Implementation Roadmap
 
 **Status:** Phase 1 planning baseline; M1, M2a, M2b, M3 readiness, M7 discovery,
-M7a and M7b (implementation) delivered. M7b.1 corrections and M8a printing
-software are delivered; M7b runtime acceptance and M8b hardware validation are not
-yet executed (see `M7B_ACCEPTANCE_TEST_REPORT.md` and `M8A_PRINTING_REPORT.md`).
+M7a and M7b (implementation) delivered. M7b.1 corrections, M8a printing
+software, and M8a.1 print reliability are delivered; M7b runtime acceptance and M8b
+hardware validation are not
+yet executed (see `M7B_ACCEPTANCE_TEST_REPORT.md` and
+`M8A_PRINTING_REPORT.md`).
 **Companion:** `PRODUCT_REQUIREMENTS.md`, `SYSTEM_ARCHITECTURE.md`, `SECURITY_THREAT_MODEL.md`
 
 ---
@@ -207,6 +209,7 @@ M7 is split into two implementation steps plus a runtime acceptance gate:
 | Sub-step | Scope | Status |
 |----------|-------|--------|
 | **M8a** Printing software | Roles, host/port, paper/protocol, queue summary, retry, test prints, dry-run output, reachability, duplicate protection, en/hi/mr raster path | Delivered (software); see `M8A_PRINTING_REPORT.md` |
+| **M8a.1** Print reliability | DB-level open-job uniqueness + dedupe migration, atomic claims, idempotent acks, stale-claim cancel, retry conflict, RAQM/font capability reporting, fail-safe Devanagari, status UI + hi/mr strings | Delivered and tested locally (PostgreSQL 18, built print-agent image); see `M8A_PRINTING_REPORT.md` |
 | **M8b** Hardware validation | 58/80 mm printers, cash drawer, Devanagari legibility, offline print | **Not tested** (no hardware purchased) |
 
 | Field | Content |

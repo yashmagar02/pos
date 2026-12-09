@@ -14,7 +14,7 @@ progress, tests, or deployment hardening.
 | GST-08 | Pre-supply vs post-supply discount treatment and credit-note period | Discount and credit-note activation | Restaurant + CA | Pending |
 | UQ-01 | Final product name, logo, and palette | Brand finalization (placeholder shipped) | Product owner | Pending |
 | UQ-02 | Redistribution licence for a Devanagari font binary | Bundling a font file (system stack used for now) | Product owner + legal | Pending |
-| HW-01 | Physical printer compatibility (Epson TM-T88VII / TM-m30III) and Devanagari raster output | Printing acceptance claim on hardware | Pilot site | Pending - software path done in M8a; no hardware tested |
+| HW-01 | Physical printer compatibility (Epson TM-T88VII / TM-m30III) and Devanagari raster output | Printing acceptance claim on hardware | Pilot site | Pending - software path hardened in M8a.1 (RAQM/font now asserted at image build); no hardware tested |
 | HW-02 | Site survey: LAN, power, UPS, printer placement, terminal count | Final installation quotation and acceptance run | Pilot site | Pending |
 
 Detailed GST evidence format and the full question set (including GST-05, -06,
