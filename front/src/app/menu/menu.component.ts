@@ -13,6 +13,7 @@ import {
   TableCartResponse,
 } from '../services/api.service';
 import { AudioService } from '../services/audio.service';
+import { ConnectivityService } from '../services/connectivity.service';
 import { environment } from '../../environments/environment';
 import { FocusFirstInputDirective } from '../shared/focus-first-input.directive';
 import { LanguagePickerComponent } from '../shared/language-picker.component';
@@ -91,6 +92,7 @@ export class MenuComponent implements OnInit, OnDestroy {
   private audio = inject(AudioService);
   private sanitizer = inject(DomSanitizer);
   private translate = inject(TranslateService);
+  private connectivity = inject(ConnectivityService);
 
   // Core state
   loading = signal(true);
@@ -1740,6 +1742,10 @@ export class MenuComponent implements OnInit, OnDestroy {
 
   selectPayRevolut() {
     if (!this.currentOrderId || !this.tableToken) return;
+    if (!this.connectivity.isRevolutAvailable()) {
+      alert(this.translate.instant('PAYMENTS.ONLINE_UNAVAILABLE_WAN_DOWN'));
+      return;
+    }
     this.paymentRequestSending.set(true);
     this.api.createRevolutOrder(this.currentOrderId, this.tableToken).subscribe({
       next: (res) => {
@@ -1759,6 +1765,10 @@ export class MenuComponent implements OnInit, OnDestroy {
 
   selectPayCrypto() {
     if (!this.currentOrderId || !this.tableToken) return;
+    if (!this.connectivity.isStripeAvailable()) {
+      alert(this.translate.instant('PAYMENTS.ONLINE_UNAVAILABLE_WAN_DOWN'));
+      return;
+    }
     const stripeKey = this.api.getStripePublishableKey();
     if (!stripeKey) {
       alert(this.translate.instant('PAYMENTS.CRYPTO_NOT_CONFIGURED'));
@@ -1932,6 +1942,12 @@ export class MenuComponent implements OnInit, OnDestroy {
   // --- Stripe flow (existing, now triggered from payment options) ---
 
   private async doStripeCheckout(payMySessionOnly = false) {
+    // Verify WAN connectivity before allowing online payments
+    if (!this.connectivity.isStripeAvailable()) {
+      this.paymentRequestSending.set(false);
+      alert(this.translate.instant('PAYMENTS.ONLINE_UNAVAILABLE_WAN_DOWN'));
+      return;
+    }
     // Verify Stripe publishable key is configured before proceeding
     const stripeKey = this.api.getStripePublishableKey();
     if (!stripeKey) {

@@ -1149,6 +1149,7 @@ def health_db(session: Session = Depends(get_session)) -> dict:
 @app.get("/system/capabilities")
 def get_system_capabilities(
     session: Session = Depends(get_session),
+    current_user: Annotated[models.User | None, Depends(security.get_current_user_optional)] = None,
 ) -> dict:
     """
     Return system capability document for offline Tier detection.
@@ -1167,19 +1168,34 @@ def get_system_capabilities(
     if cached and (now - cached["timestamp"] < cache_ttl):
         return cached["data"]
 
-    # Probe WAN reachability (bounded timeout)
+    # Probe WAN reachability (bounded timeout) - use allowlisted HTTPS endpoints
     wan_status = "unreachable"
     wan_last_checked = now
     try:
         import urllib.request
-        # Quick probe to a reliable external host (Google DNS)
-        urllib.request.urlopen("http://8.8.8.8", timeout=2)
-        wan_status = "reachable"
+        # Probe allowlisted HTTPS endpoints with short timeout
+        # Google DNS over HTTPS is a reliable, non-tracking endpoint
+        for probe_url in ("https://dns.google/resolve?name=example.com&type=A", "https://cloudflare-dns.com/dns-query?name=example.com&type=A"):
+            try:
+                req = urllib.request.Request(probe_url, headers={"Accept": "application/dns-json"})
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    if resp.status == 200:
+                        wan_status = "reachable"
+                        break
+            except Exception:
+                continue
     except Exception:
         wan_status = "unreachable"
 
     # Check provider configurations (use getattr for optional settings)
     providers = {}
+    # Stripe
+    stripe_secret_key = getattr(settings, "stripe_secret_key", None)
+    if stripe_secret_key:
+        providers["stripe"] = "configured" if wan_status == "reachable" else "unavailable"
+    else:
+        providers["stripe"] = "not_configured"
+
     # Razorpay
     razorpay_key_id = getattr(settings, "razorpay_key_id", None)
     razorpay_key_secret = getattr(settings, "razorpay_key_secret", None)
@@ -1187,6 +1203,14 @@ def get_system_capabilities(
         providers["razorpay"] = "configured" if wan_status == "reachable" else "unavailable"
     else:
         providers["razorpay"] = "not_configured"
+
+    # Revolut
+    revolut_client_id = getattr(settings, "revolut_client_id", None)
+    revolut_client_secret = getattr(settings, "revolut_client_secret", None)
+    if revolut_client_id and revolut_client_secret:
+        providers["revolut"] = "configured" if wan_status == "reachable" else "unavailable"
+    else:
+        providers["revolut"] = "not_configured"
 
     # SMTP
     smtp_host = getattr(settings, "smtp_host", None)
@@ -1206,6 +1230,9 @@ def get_system_capabilities(
         providers["remote_backup"] = "configured" if wan_status == "reachable" else "unavailable"
     else:
         providers["remote_backup"] = "not_configured"
+
+    # Local backup capability
+    providers["local_backup"] = "available"
 
     # Determine offline tier
     if wan_status == "reachable":
@@ -19738,6 +19765,33 @@ def create_payment_intent(
             metadata["table_id"] = str(table.id)
         else:
             metadata["order_channel"] = models.OrderChannel.satisfecho_delivery.value
+
+        # Check WAN connectivity before attempting external Stripe call
+        # Only applies to online payments (not crypto which is handled differently)
+        if not is_crypto:
+            from app.settings import settings
+            # Quick WAN probe with short timeout
+            wan_reachable = False
+            try:
+                import urllib.request
+                for probe_url in ("https://dns.google/resolve?name=example.com&type=A", "https://cloudflare-dns.com/dns-query?name=example.com&type=A"):
+                    try:
+                        req = urllib.request.Request(probe_url, headers={"Accept": "application/dns-json"})
+                        with urllib.request.urlopen(req, timeout=3) as resp:
+                            if resp.status == 200:
+                                wan_reachable = True
+                                break
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            
+            if not wan_reachable:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Online payments unavailable: Internet connection is down. Please use cash, card at table, or call a waiter."
+                )
+
         create_kwargs: dict[str, Any] = {
             "amount": charge_cents,
             "currency": stripe_currency,
@@ -20027,6 +20081,28 @@ def create_revolut_order(
                 f"?order_id={order_id}&public_order_token={tok}"
             )
             cancel_url = f"{base}/delivery/{order.tenant_id}"
+
+    # Check WAN connectivity before attempting external Revolut call
+    wan_reachable = False
+    try:
+        import urllib.request
+        for probe_url in ("https://dns.google/resolve?name=example.com&type=A", "https://cloudflare-dns.com/dns-query?name=example.com&type=A"):
+            try:
+                req = urllib.request.Request(probe_url, headers={"Accept": "application/dns-json"})
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    if resp.status == 200:
+                        wan_reachable = True
+                        break
+            except Exception:
+                continue
+    except Exception:
+        pass
+    
+    if not wan_reachable:
+        raise HTTPException(
+            status_code=503,
+            detail="Online payments unavailable: Internet connection is down. Please use cash, card at table, or call a waiter."
+        )
 
     try:
         rev_order = _revolut_create_order(

@@ -3087,7 +3087,8 @@
     "CRYPTO_CONFIRM_FAILED": "Crypto payment could not be confirmed. Please ask staff for help.",
     "PAY_MY_ITEMS": "Pay my items",
     "PAY_MY_ITEMS_DESC": "Pay only the dishes you ordered — others can pay their own share",
-    "PARTIAL_PAYMENT_SUCCESS": "Your share is paid. Remaining balance stays on the table."
+    "PARTIAL_PAYMENT_SUCCESS": "Your share is paid. Remaining balance stays on the table.",
+    "ONLINE_UNAVAILABLE_WAN_DOWN": "Online payments are currently unavailable because the Internet connection is down. Please use cash, card at table, or call a waiter."
   },
   "ERRORS": {
     "GENERIC": "Something went wrong. Please try again.",

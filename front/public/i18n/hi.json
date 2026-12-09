@@ -3048,7 +3048,8 @@
     "CRYPTO_CONFIRM_FAILED": "क्रिप्टो भुगतान की पुष्टि नहीं हो सकी। कृपया स्टाफ़ से पूछें।",
     "PAY_MY_ITEMS": "Pay my items",
     "PAY_MY_ITEMS_DESC": "Pay only the dishes you ordered — others can pay their own share",
-    "PARTIAL_PAYMENT_SUCCESS": "Your share is paid. Remaining balance stays on the table."
+    "PARTIAL_PAYMENT_SUCCESS": "Your share is paid. Remaining balance stays on the table.",
+    "ONLINE_UNAVAILABLE_WAN_DOWN": "इंटरनेट कनेक्शन डाउन होने के कारण ऑनलाइन भुगतान वर्तमान में अनुपलब्ध हैं। कृपया नकद, टेबल पर कार्ड, या वेटर को बुलाएं।"
   },
   "ERRORS": {
     "GENERIC": "कुछ गलत हो गया। कृपया पुन: प्रयास करें।",
