@@ -179,6 +179,8 @@ openssl x509 -in pos.local.pem -noout -checkhost pos.local
 openssl pkey -in pos.local-key.pem -noout
 rm -f pos.local.csr rootCA.srl ca.srl
 '@
+    # PowerShell here-strings contain CRLF; `sh -c` rejects "set -e\r".
+    $script = $script -replace "`r", ''
     $image = Get-BackendImage
     & docker run --rm -v "${Root}\certs:/certs" -w /certs --entrypoint sh $image -c $script
     if ($LASTEXITCODE -ne 0) { Stop-WithError 'Certificate generation failed (container image missing or OpenSSL error).' }
