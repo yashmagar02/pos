@@ -403,13 +403,14 @@ type NavGroupKey = 'operations' | 'planning' | 'catalog' | 'admin';
         @if (showOfflineBanner()) {
           <div
             class="connectivity-banner"
-            [class.connectivity-banner--offline]="connectivity.status() !== 'online'"
+            [class.connectivity-banner--wan-degraded]="connectivity.isWanDegraded()"
+            [class.connectivity-banner--server-unreachable]="connectivity.isServerUnreachable()"
             [class.connectivity-banner--pending]="offlineQueue.pendingCount() > 0 && connectivity.isOnline()"
             role="status"
           >
-            @if (connectivity.status() === 'offline') {
+            @if (connectivity.isServerUnreachable()) {
               {{ 'OFFLINE.BANNER_OFFLINE' | translate }}
-            } @else if (connectivity.status() === 'degraded') {
+            } @else if (connectivity.isWanDegraded()) {
               {{ 'OFFLINE.BANNER_DEGRADED' | translate }}
             } @else if (offlineQueue.pendingCount() > 0) {
               {{ 'OFFLINE.BANNER_PENDING' | translate: { count: offlineQueue.pendingCount() } }}

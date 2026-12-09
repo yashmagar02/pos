@@ -23,9 +23,9 @@ import { ApiService } from '../services/api.service';
           [class.offline-status--bad]="!connectivity.isOnline()"
           role="status"
         >
-          @if (connectivity.status() === 'online') {
+          @if (connectivity.isOnline()) {
             {{ 'OFFLINE.STATUS_ONLINE' | translate }}
-          } @else if (connectivity.status() === 'degraded') {
+          } @else if (connectivity.isWanDegraded()) {
             {{ 'OFFLINE.STATUS_DEGRADED' | translate }}
           } @else {
             {{ 'OFFLINE.STATUS_OFFLINE' | translate }}
