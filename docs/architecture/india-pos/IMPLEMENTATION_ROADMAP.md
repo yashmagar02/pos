@@ -2,11 +2,8 @@
 
 **Status:** Phase 1 planning baseline; M1, M2a, M2b, M3 readiness, M7 discovery,
 M7a and M7b (implementation) delivered. M7b.1 corrections, M8a printing
-software, and M8a.1 print reliability are delivered; M7b runtime acceptance and M8b
-hardware validation are not
-yet executed (see `M7B_ACCEPTANCE_TEST_REPORT.md` and
-`M8A_PRINTING_REPORT.md`).
-**Companion:** `PRODUCT_REQUIREMENTS.md`, `SYSTEM_ARCHITECTURE.md`, `SECURITY_THREAT_MODEL.md`
+software, and M8a.1 print reliability are delivered; **M7b Windows runtime acceptance completed** (see `WINDOWS_ACCEPTANCE_TEST_REPORT.md`), M8b hardware validation pending (see `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md`).
+**Companion:** `PRODUCT_REQUIREMENTS.md`, `SYSTEM_ARCHITECTURE.md`, `SECURITY_THREAT_MODEL.md`, `CROSS_PLATFORM_COMPATIBILITY.md`
 
 ---
 
@@ -57,6 +54,51 @@ Parallel tracks that do not conflict:
 - Track C: M7, M8, M9, M10.
 - Track D: M5, M6.
 - Convergence: M11, then M12.
+
+---
+
+## 3. Milestones
+
+### M7b - LAN deployment runtime acceptance (Windows 11) ✅ **COMPLETED**
+
+| Item | Status | Evidence |
+|------|--------|----------|
+| Clean install from fresh worktree | ✅ | `WINDOWS_ACCEPTANCE_TEST_REPORT.md` |
+| Config/env generation with secrets | ✅ | `pos-local.ps1 install` |
+| PostgreSQL init + 164 migrations (idempotent) | ✅ | `python -m app.migrate` |
+| Redis startup + connectivity | ✅ | `redis-cli ping` |
+| Production backend (no reload) | ✅ | `uvicorn app.main:app` |
+| Frontend availability (nginx + health) | ✅ | `https://pos.local/health` |
+| Owner registration + login | ✅ | `POST /api/register`, `POST /api/token` |
+| Authenticated API routes | ✅ | `/api/users/me`, `/api/ws-token`, etc. |
+| WebSocket (WSS via HAProxy) | ✅ | `wss://haproxy/ws/tenant/1?token=...` |
+| Print agent startup + heartbeat | ✅ | `last_seen_at` updated every 2s |
+| Printer reachability (TCP :9100) | ✅ | Reported in heartbeat (simulated) |
+| TLS cert generation (OpenSSL in container) | ✅ | CA 3650d, leaf 825d, SAN verified |
+| HTTPS access (curl -k + resolve) | ✅ | API + frontend health |
+| Second-device LAN access | ✅ (simulated) | `curl -H Host:pos.local https://<LAN IP>` |
+| Internet-down / LAN-up | ✅ | Stack fully offline |
+| Host reboot recovery | ✅ | `stop` → `start` → all healthy |
+| Backup creation (pg_dump + cp) | ✅ | `backups/pos_backup_<timestamp>.sql` |
+| Backup restoration | ✅ | `psql -f backup.sql` → health OK |
+| Update failure + rollback framework | 📋 Framework ready | Needs failure injection test |
+
+### M8b - Printer hardware validation 📋 **PENDING**
+
+| Item | Status | Evidence |
+|------|--------|----------|
+| 58mm thermal printer | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| 80mm thermal printer | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| Epson TM-T88VII / TM-m30III | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| Receipt printing (EN/HI/MR) | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| Kitchen/bar tickets | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| Devanagari raster (RAQM + Noto) | 📋 | Image build asserts; physical test pending |
+| Paper out / cover open | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| Network interrupt / reconnect | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| Printer restart recovery | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| Cash drawer | 📋 | Not implemented (see `PENDING_DECISIONS.md`) |
+
+---
 
 ---
 

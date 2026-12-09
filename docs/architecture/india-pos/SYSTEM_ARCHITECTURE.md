@@ -1,8 +1,10 @@
 # India POS - System Architecture
 
-**Status:** Phase 1 design baseline
+**Status:** Phase 1 design baseline. Windows 11 runtime acceptance completed (see
+`WINDOWS_ACCEPTANCE_TEST_REPORT.md`). Linux CI validates container compatibility.
+macOS and physical hardware not yet verified.
 **Scope:** Target architecture, current-to-target mapping, subsystem interactions, single points of failure
-**Companion:** `PRODUCT_REQUIREMENTS.md`, `DATA_MODEL_DESIGN.md`, `PAYMENT_ARCHITECTURE.md`, `INDIA_GST_ARCHITECTURE.md`, `DEPLOYMENT_ARCHITECTURE.md`, `OFFLINE_ARCHITECTURE.md`, `SECURITY_THREAT_MODEL.md`
+**Companion:** `PRODUCT_REQUIREMENTS.md`, `DATA_MODEL_DESIGN.md`, `PAYMENT_ARCHITECTURE.md`, `INDIA_GST_ARCHITECTURE.md`, `DEPLOYMENT_ARCHITECTURE.md`, `OFFLINE_ARCHITECTURE.md`, `SECURITY_THREAT_MODEL.md`, `CROSS_PLATFORM_COMPATIBILITY.md`
 
 ---
 
@@ -15,7 +17,7 @@ Every component below is marked with one of:
 - **REPLACE** - existing module is replaced behind the same boundary.
 - **NEW** - no equivalent exists today.
 
-Facts verified in the repository at baseline commit `89f3dd3e`:
+Facts verified in the repository at baseline commit `89f3dd3e` and Windows acceptance commit `64cfd07da`:
 
 | Fact | Value | Source |
 |------|-------|--------|
@@ -24,12 +26,16 @@ Facts verified in the repository at baseline commit `89f3dd3e`:
 | Row-level security | none | migrations and `db.py` |
 | Roles | 10 | `UserRole` |
 | Permissions | 41 | `back/app/permissions.py` |
-| Migrations | 163, latest `20261206140000` | `back/app/migrations/` |
+| Migrations | 164, latest `20261209120000` | `back/app/migrations/` |
 | Backend tests | 150 files, 772 cases in the Phase 0 run | `back/tests/` |
 | Browser test scripts | 92 `test-*.mjs` | `front/scripts/` |
 | i18n bundles | 10: `ar`, `bg`, `ca`, `de`, `en`, `es`, `fr`, `hi`, `ur`, `zh-CN` | `front/public/i18n/` |
 | Production frontend | prerendered static plus CSR shell served by nginx; no Node server in production | `front/Dockerfile.prod`, `front/nginx.conf` |
-| Runtime services | `back`, `front`, `db`, `redis`, `ws-bridge`, `haproxy` | `docker-compose.yml` |
+| Runtime services | `back`, `front`, `db`, `redis`, `ws-bridge`, `haproxy`, `print-agent` | `docker-compose.yml` + `docker-compose.local.yml` |
+| Windows runtime acceptance | **Verified on Windows** (full stack) | `WINDOWS_ACCEPTANCE_TEST_REPORT.md` |
+| Linux CI | **Verified on Linux CI** (tests, builds) | `.github/workflows/india-pos-ci.yml` |
+| macOS | **Not tested** | — |
+| Physical printer | **Not tested** | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
 
 ---
 
