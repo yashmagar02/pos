@@ -181,8 +181,14 @@ rm -f pos.local.csr rootCA.srl ca.srl
 '@
     # PowerShell here-strings contain CRLF; `sh -c` rejects "set -e\r".
     $script = $script -replace "`r", ''
+    # Multi-line text passed through `docker -c` is mangled on Windows, so mount
+    # the script read-only into the container instead.
+    $scriptPath = Join-Path $Root 'tmp/gen-certs.sh'
+    New-Item -ItemType Directory -Force -Path tmp | Out-Null
+    [System.IO.File]::WriteAllText($scriptPath, $script.Replace("`r`n", "`n"))
     $image = Get-BackendImage
-    & docker run --rm -v "${Root}\certs:/certs" -w /certs --entrypoint sh $image -c $script
+    & docker run --rm -v "${Root}\certs:/certs" -v "${scriptPath}:/gen.sh:ro" -w /certs --entrypoint sh $image /gen.sh
+    Remove-Item -Force $scriptPath -ErrorAction SilentlyContinue
     if ($LASTEXITCODE -ne 0) { Stop-WithError 'Certificate generation failed (container image missing or OpenSSL error).' }
 
     # HAProxy expects certificate + matching private key in one PEM (`crt`).
