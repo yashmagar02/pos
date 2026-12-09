@@ -1146,6 +1146,89 @@ def health_db(session: Session = Depends(get_session)) -> dict:
         raise HTTPException(status_code=503, detail=f"Database error: {e}")
 
 
+@app.get("/system/capabilities")
+def get_system_capabilities(
+    session: Session = Depends(get_session),
+) -> dict:
+    """
+    Return system capability document for offline Tier detection.
+    Used by frontend to determine WAN status and available integrations.
+    Cached for 30s to avoid excessive external probes.
+    """
+    import time
+    from app.settings import settings
+
+    now = time.time()
+    cache_key = "_capabilities_cache"
+    cache_ttl = 30  # seconds
+
+    # Check in-memory cache
+    cached = getattr(get_system_capabilities, cache_key, None)
+    if cached and (now - cached["timestamp"] < cache_ttl):
+        return cached["data"]
+
+    # Probe WAN reachability (bounded timeout)
+    wan_status = "unreachable"
+    wan_last_checked = now
+    try:
+        import urllib.request
+        # Quick probe to a reliable external host (Google DNS)
+        urllib.request.urlopen("http://8.8.8.8", timeout=2)
+        wan_status = "reachable"
+    except Exception:
+        wan_status = "unreachable"
+
+    # Check provider configurations (use getattr for optional settings)
+    providers = {}
+    # Razorpay
+    razorpay_key_id = getattr(settings, "razorpay_key_id", None)
+    razorpay_key_secret = getattr(settings, "razorpay_key_secret", None)
+    if razorpay_key_id and razorpay_key_secret:
+        providers["razorpay"] = "configured" if wan_status == "reachable" else "unavailable"
+    else:
+        providers["razorpay"] = "not_configured"
+
+    # SMTP
+    smtp_host = getattr(settings, "smtp_host", None)
+    smtp_port = getattr(settings, "smtp_port", None)
+    smtp_user = getattr(settings, "smtp_user", None)
+    smtp_password = getattr(settings, "smtp_password", None)
+    if smtp_host and smtp_port and smtp_user and smtp_password:
+        providers["smtp"] = "configured" if wan_status == "reachable" else "unavailable"
+    else:
+        providers["smtp"] = "not_configured"
+
+    # Remote backup (object storage)
+    backup_s3_endpoint = getattr(settings, "backup_s3_endpoint", None)
+    backup_s3_access_key = getattr(settings, "backup_s3_access_key", None)
+    backup_s3_secret_key = getattr(settings, "backup_s3_secret_key", None)
+    if backup_s3_endpoint and backup_s3_access_key and backup_s3_secret_key:
+        providers["remote_backup"] = "configured" if wan_status == "reachable" else "unavailable"
+    else:
+        providers["remote_backup"] = "not_configured"
+
+    # Determine offline tier
+    if wan_status == "reachable":
+        offline_tier = "T0"  # Full function
+    else:
+        offline_tier = "T1"  # LAN degraded - core operations work, WAN services blocked
+
+    data = {
+        "local_server": "available",
+        "wan": {
+            "status": wan_status,
+            "last_checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wan_last_checked)),
+        },
+        "integrations": providers,
+        "offline_tier": offline_tier,
+        "server_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+    }
+
+    # Cache the result
+    setattr(get_system_capabilities, cache_key, {"timestamp": now, "data": data})
+    return data
+
+
 # ============ PUBLIC TENANTS (no auth) ============
 
 

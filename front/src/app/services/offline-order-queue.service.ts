@@ -8,7 +8,13 @@ import {
   readOfflineMenuCache,
   writeOfflineMenuCache,
 } from './offline-menu-idb';
+import {
+  readOfflineQueue,
+  writeOfflineQueue,
+  migrateLegacyQueue,
+} from './offline-queue-idb';
 
+/** Legacy localStorage key; IndexedDB is the authoritative queue store (M9.0). */
 const QUEUE_KEY = 'pos_offline_cash_queue_v1';
 /** Legacy localStorage mirror; IndexedDB is the durable source of truth (#461). */
 const CACHE_KEY = 'pos_offline_cache_v1';
@@ -65,7 +71,8 @@ export class OfflineOrderQueueService {
 
   constructor() {
     if (!isPlatformBrowser(this.platformId)) return;
-    this.loadFromStorage();
+    // Load queue from IndexedDB (authoritative), migrate legacy localStorage if needed
+    void this.loadQueueFromIdb();
     void this.hydrateCacheFromIdb();
     window.addEventListener('online', () => void this.flush());
     setInterval(() => {
@@ -73,6 +80,41 @@ export class OfflineOrderQueueService {
         void this.flush();
       }
     }, 15_000);
+  }
+
+  /** Load queue from IndexedDB, migrate legacy localStorage on first run. */
+  private async loadQueueFromIdb(): Promise<void> {
+    try {
+      // First, attempt to migrate any legacy localStorage queue
+      const migrated = await migrateLegacyQueue();
+      if (migrated) {
+        this.queueSignal.set(migrated);
+        return;
+      }
+      // Otherwise, load from IndexedDB
+      const fromIdb = await readOfflineQueue();
+      if (fromIdb) {
+        this.queueSignal.set(fromIdb);
+        return;
+      }
+      // Fallback: load from localStorage (should not happen after migration)
+      const rawQ = localStorage.getItem(QUEUE_KEY);
+      if (rawQ) {
+        const parsed = JSON.parse(rawQ) as OfflineCashQueueItem[];
+        if (Array.isArray(parsed)) {
+          this.queueSignal.set(
+            parsed.map((q) => ({
+              ...q,
+              payment_intent: q.payment_intent === 'card' ? 'card' : 'cash',
+            }))
+          );
+          // Mirror to IndexedDB for future loads
+          void writeOfflineQueue(this.queueSignal());
+        }
+      }
+    } catch {
+      /* ignore corrupt */
+    }
   }
 
   refreshCacheFromServer(): void {
@@ -105,12 +147,12 @@ export class OfflineOrderQueueService {
     });
   }
 
-  enqueueCashSale(opts: {
+  async enqueueCashSale(opts: {
     productId: number;
     quantity: number;
     customerName?: string;
     paymentIntent?: OfflinePaymentIntent;
-  }): OfflineCashQueueItem | null {
+  }): Promise<OfflineCashQueueItem | null> {
     const cache = this.cacheSignal();
     const table = cache?.take_away_table;
     if (!table) return null;
@@ -130,7 +172,7 @@ export class OfflineOrderQueueService {
     };
     const next = [...this.queueSignal(), item];
     this.queueSignal.set(next);
-    this.persistQueue(next);
+    await this.persistQueue(next);
     if (this.connectivity.isOnline()) {
       void this.flush();
     }
@@ -153,7 +195,7 @@ export class OfflineOrderQueueService {
 
         items[i] = { ...q, status: 'syncing', error: undefined };
         this.queueSignal.set([...items]);
-        this.persistQueue(items);
+        await this.persistQueue(items);
 
         try {
           const res = await firstValueFrom(
@@ -185,7 +227,7 @@ export class OfflineOrderQueueService {
           if (retryable) break; // stop flush on network blip; resume later
         }
         this.queueSignal.set([...items]);
-        this.persistQueue(items);
+        await this.persistQueue(items);
       }
       // Drop synced items older than keep window (keep last few for UI feedback)
       const trimmed = this.queueSignal().filter(
@@ -199,7 +241,7 @@ export class OfflineOrderQueueService {
         return syncedKept <= 5;
       });
       this.queueSignal.set(cleaned);
-      this.persistQueue(cleaned);
+      await this.persistQueue(cleaned);
     } finally {
       this.flushing = false;
     }
@@ -277,7 +319,14 @@ export class OfflineOrderQueueService {
     }
   }
 
-  private persistQueue(items: OfflineCashQueueItem[]): void {
+  private async persistQueue(items: OfflineCashQueueItem[]): Promise<void> {
+    // IndexedDB is the authoritative store
+    try {
+      await writeOfflineQueue(items);
+    } catch {
+      /* ignore quota / private mode */
+    }
+    // Mirror to localStorage for backward compatibility
     try {
       localStorage.setItem(QUEUE_KEY, JSON.stringify(items));
     } catch {
