@@ -354,6 +354,32 @@ class TestPrintJobs(PgClientTestCase):
         )
         self.assertEqual(bad_role.status_code, 400)
 
+    def test_bridge_status_reports_printer_reachability(self) -> None:
+        h = _bearer_headers(self.owner_a)
+        agent = self.client.post(
+            "/tenant/print-agents",
+            headers=h,
+            json={"device_id": "pi-reach"},
+        ).json()
+        token = agent["token"]
+        hb = self.client.post(
+            "/print-agent/heartbeat",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "dry_run": False,
+                "printers": [
+                    {"role": "kitchen", "host": "10.0.0.5", "port": 9100, "reachable": True},
+                    {"role": "receipt", "host": "10.0.0.6", "port": 9100, "reachable": False, "error": "refused"},
+                ],
+            },
+        )
+        self.assertEqual(hb.status_code, 200, hb.text)
+        self.assertFalse(hb.json()["printers_reachable"])
+        st = self.client.get("/print-jobs/status", headers=h).json()
+        self.assertFalse(st["printers_reachable"])
+        self.assertEqual(len(st["printers"]), 2)
+        self.assertEqual(st["printers"][1]["error"], "refused")
+
     def test_print_agent_version_constant_matches_script(self) -> None:
         from pathlib import Path
         import re

@@ -86,14 +86,79 @@ else
 fi
 echo ""
 
+echo "=== TLS ==="
+if [[ -f certs/pos.local-bundle.pem && -f certs/pos.local.pem && -f certs/pos.local-key.pem ]]; then
+    if openssl x509 -in certs/pos.local.pem -noout 2>/dev/null \
+            && diff <(openssl x509 -in certs/pos.local.pem -noout -pubkey) \
+                    <(openssl pkey -in certs/pos.local-key.pem -pubout) >/dev/null \
+            && grep -q "PRIVATE KEY" certs/pos.local-bundle.pem; then
+        pass "HAProxy TLS bundle (certificate matches key)"
+    else
+        bad "HAProxy TLS bundle is invalid (re-run ./install-local.sh)"
+    fi
+else
+    bad "HAProxy TLS bundle files missing (re-run ./install-local.sh)"
+fi
+echo ""
+
 echo "=== Print agent ==="
 TOKEN="$(read_env PRINT_AGENT_TOKEN)"
 if [[ -z "$TOKEN" ]]; then
     warn "PRINT_AGENT_TOKEN not configured (Settings -> Printing)"
-elif [[ "$("${COMPOSE[@]}" ps --status running --services 2>/dev/null | grep -c '^print-agent$')" == "1" ]]; then
-    pass "print-agent container running"
 else
-    bad "print-agent container not running"
+    if [[ "$("${COMPOSE[@]}" ps --status running --services 2>/dev/null | grep -c '^print-agent$')" == "1" ]]; then
+        pass "print-agent container running"
+    else
+        bad "print-agent container not running"
+    fi
+
+    AGENT_ONLINE_COUNT="$("${COMPOSE[@]}" exec -T db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -t -A -c \
+        "SELECT count(*) FROM print_agent WHERE revoked_at IS NULL AND last_seen_at > now() - interval '60 seconds';" \
+        2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "${AGENT_ONLINE_COUNT:-0}" =~ ^[0-9]+$ ]] && (( AGENT_ONLINE_COUNT > 0 )); then
+        pass "agent authenticated (heartbeat within 60s)"
+    else
+        bad "no authenticated agent heartbeat in the last 60s"
+    fi
+
+    REPORT="$("${COMPOSE[@]}" exec -T db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -t -A -c \
+        "SELECT coalesce(last_report::text, '') FROM print_agent WHERE revoked_at IS NULL AND last_seen_at IS NOT NULL ORDER BY last_seen_at DESC LIMIT 1;" \
+        2>/dev/null | tr -d '\r' || true)"
+    if [[ -n "$REPORT" ]]; then
+        PRINTER_STATE="$(python3 - "$REPORT" <<'PY'
+import json
+import sys
+
+raw = json.loads(sys.argv[1] or "{}")
+rows = [r for r in (raw.get("printers") or []) if isinstance(r, dict)]
+if raw.get("dry_run"):
+    print("dry-run")
+    sys.exit(4)
+configured = [r for r in rows if "default 127.0.0.1" not in str(r.get("source") or "")]
+if not configured:
+    print("unconfigured")
+    sys.exit(3)
+down = [r for r in configured if r.get("reachable") is False]
+if down:
+    print("down " + ", ".join(f"{r.get('role')} {r.get('host')}:{r.get('port')}" for r in down))
+    sys.exit(2)
+if all(r.get("reachable") is True for r in configured):
+    print("up " + ", ".join(f"{r.get('role')}={r.get('host')}:{r.get('port')}" for r in configured))
+    sys.exit(0)
+print("unknown")
+sys.exit(3)
+PY
+)" || PRINTER_RC=$?
+        case "${PRINTER_RC:-0}" in
+            0) pass "printers reachable ($PRINTER_STATE)" ;;
+            4) warn "print agent is in dry-run mode; no printer reachability known" ;;
+            2) bad "printer unreachable ($PRINTER_STATE)" ;;
+            3) warn "printer reachability unknown or no printer configured" ;;
+            *) warn "could not read printer report" ;;
+        esac
+    else
+        warn "no printer report received from the agent yet"
+    fi
 fi
 echo ""
 

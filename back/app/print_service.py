@@ -118,6 +118,16 @@ def agent_to_dict(agent: models.PrintAgent, *, include_online: bool = True) -> d
         if isinstance(raw_ver, str) and raw_ver.strip():
             reported_ver = raw_ver.strip()
     ver = agent_version_info(reported_ver)
+    printer_rows = report.get("printers") if isinstance(report, dict) else None
+    printers_reachable: bool | None = None
+    if isinstance(printer_rows, list) and printer_rows:
+        states = [
+            row.get("reachable") for row in printer_rows if isinstance(row, dict)
+        ]
+        if any(state is False for state in states):
+            printers_reachable = False
+        elif states and all(state is True for state in states):
+            printers_reachable = True
     return {
         "id": agent.id,
         "tenant_id": agent.tenant_id,
@@ -127,6 +137,7 @@ def agent_to_dict(agent: models.PrintAgent, *, include_online: bool = True) -> d
         "revoked_at": agent.revoked_at.isoformat() if agent.revoked_at else None,
         "created_at": agent.created_at.isoformat() if agent.created_at else None,
         "online": online,
+        "printers_reachable": printers_reachable,
         "last_report": report,
         "agent_version": ver["reported_version"],
         "expected_agent_version": ver["expected_version"],
@@ -240,6 +251,9 @@ def _sanitize_agent_report(raw: dict[str, Any] | None) -> dict[str, Any] | None:
                 port = 9100
             model = str(row.get("model") or "")[:120]
             source = str(row.get("source") or "")[:80]
+            raw_reachable = row.get("reachable")
+            reachable = raw_reachable if isinstance(raw_reachable, bool) else None
+            error = str(row.get("error") or "")[:160]
             printers_out.append(
                 {
                     "role": role,
@@ -247,6 +261,8 @@ def _sanitize_agent_report(raw: dict[str, Any] | None) -> dict[str, Any] | None:
                     "port": max(1, min(port, 65535)),
                     "model": model,
                     "source": source,
+                    "reachable": reachable,
+                    "error": error,
                 }
             )
     out: dict[str, Any] = {
@@ -296,12 +312,35 @@ def tenant_bridge_status(session: Session, tenant_id: int) -> dict[str, Any]:
     for a in agents:
         if a.last_seen_at and (latest is None or a.last_seen_at > latest):
             latest = a.last_seen_at
+    printers_reachable: bool | None = None
+    printers: list[dict[str, Any]] = []
+    for d in online_agents:
+        if d.get("printers_reachable") is False:
+            printers_reachable = False
+        elif d.get("printers_reachable") is True and printers_reachable is not False:
+            printers_reachable = True
+        report = d.get("last_report")
+        rows = report.get("printers") if isinstance(report, dict) else None
+        if not printers and isinstance(rows, list):
+            printers = [
+                {
+                    "role": row.get("role"),
+                    "host": row.get("host"),
+                    "port": row.get("port"),
+                    "reachable": row.get("reachable"),
+                    "error": row.get("error"),
+                }
+                for row in rows
+                if isinstance(row, dict)
+            ]
     ver = agent_version_info(reported_versions[0] if reported_versions else None)
     # Any online outdated agent triggers the Settings banner.
     if update_available:
         ver = {**ver, "update_available": True}
     return {
         "agent_online": len(online_agents) > 0,
+        "printers_reachable": printers_reachable,
+        "printers": printers,
         "online_count": len(online_agents),
         "agent_count": len(agents),
         "last_seen_at": latest.isoformat() if latest else None,

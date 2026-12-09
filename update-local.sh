@@ -78,30 +78,7 @@ fi
 # --- deploy ------------------------------------------------------------------
 echo ""
 info "Checking out $TARGET_COMMIT..."
-git checkout --detach "$TARGET_COMMIT"
-
-info "Building images..."
-"${COMPOSE[@]}" build --pull
-
-info "Starting database and cache..."
-"${COMPOSE[@]}" up -d db redis
-
-POSTGRES_USER="$(read_env POSTGRES_USER)"; POSTGRES_USER="${POSTGRES_USER:-pos}"
-POSTGRES_DB="$(read_env POSTGRES_DB)"; POSTGRES_DB="${POSTGRES_DB:-pos}"
-for _ in $(seq 1 30); do
-    "${COMPOSE[@]}" exec -T db pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null 2>&1 && break
-    sleep 2
-done
-"${COMPOSE[@]}" exec -T db pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null \
-    || fail "database not ready; code is at $TARGET_COMMIT and was NOT migrated."
-
-info "Running migrations..."
-if ! "${COMPOSE[@]}" run --rm --no-deps back python -m app.migrate; then
-    fail "migrations failed. Code is at $TARGET_COMMIT. See recovery steps below."
-fi
-
-info "Starting services..."
-"${COMPOSE[@]}" up -d
+git checkout --detach "$TARGET_COMMIT" || fail "git checkout failed; code was not changed."
 
 CURL=(curl -sS --resolve pos.local:443:127.0.0.1)
 if [[ -f certs/rootCA.pem ]]; then
@@ -118,11 +95,88 @@ verify() {
     return 1
 }
 
+MIGRATION_ATTEMPTED=0
+MIGRATION_COMPLETED=0
+
+recovery_notes() {
+    echo ""
+    echo "Recovery procedure"
+    echo "------------------"
+    echo "1. Code has been returned to: $CURRENT_COMMIT"
+    if [[ $MIGRATION_COMPLETED -eq 1 ]]; then
+        echo "2. Database migrations COMPLETED for $TARGET_COMMIT. They are NOT"
+        echo "   automatically reverted. The old code may not run on this schema."
+    elif [[ $MIGRATION_ATTEMPTED -eq 1 ]]; then
+        echo "2. Migration execution was interrupted. The database MAY have been"
+        echo "   partially changed and is NOT automatically reverted."
+    else
+        echo "2. No migration was started; the database is unchanged."
+    fi
+    echo "3. Pre-update backup (kept): $BACKUP_FILE"
+    echo "   If the database must be restored:"
+    echo "   - Encrypted:"
+    echo "       age -d -i /path/to/offsite-age-key.txt $BACKUP_FILE | \\"
+    echo "       ${COMPOSE[*]} exec -T db psql -U $POSTGRES_USER -d $POSTGRES_DB"
+    echo "   - Plain SQL:"
+    echo "       ${COMPOSE[*]} exec -T db psql -U $POSTGRES_USER -d $POSTGRES_DB < $BACKUP_FILE"
+    echo "   Restoring replaces current data. Take a fresh backup first if the"
+    echo "   database changed after this backup."
+    echo "4. Keep the offsite private key off this server. The public key in"
+    echo "   config.env cannot decrypt backups."
+}
+
+abort_after_checkout() {
+    local stage="$1"
+    echo ""
+    echo "=== Update FAILED ==="
+    echo "Failed stage: $stage"
+    echo "Rolling code back to $CURRENT_COMMIT (database is NOT rolled back automatically)."
+    git checkout --detach "$CURRENT_COMMIT" \
+        || echo "WARN: code checkout back to $CURRENT_COMMIT failed; inspect the working tree."
+    "${COMPOSE[@]}" build \
+        || echo "WARN: rebuilding the previous commit's images failed; services may be stale."
+    "${COMPOSE[@]}" up -d \
+        || echo "WARN: starting services on the previous commit failed."
+    if verify; then
+        echo "Code rollback successful. Services healthy on $CURRENT_COMMIT."
+    else
+        echo "Code rollback did not restore health. Manual intervention required."
+    fi
+    recovery_notes
+    exit 1
+}
+
+info "Building images..."
+"${COMPOSE[@]}" build --pull || abort_after_checkout "image build"
+
+info "Starting database and cache..."
+"${COMPOSE[@]}" up -d db redis || abort_after_checkout "database/cache startup"
+
+POSTGRES_USER="$(read_env POSTGRES_USER)"; POSTGRES_USER="${POSTGRES_USER:-pos}"
+POSTGRES_DB="$(read_env POSTGRES_DB)"; POSTGRES_DB="${POSTGRES_DB:-pos}"
+for _ in $(seq 1 30); do
+    "${COMPOSE[@]}" exec -T db pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null 2>&1 && break
+    sleep 2
+done
+"${COMPOSE[@]}" exec -T db pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null \
+    || abort_after_checkout "database readiness (migrations NOT started)"
+
+info "Running migrations..."
+MIGRATION_ATTEMPTED=1
+if ! "${COMPOSE[@]}" run --rm --no-deps back python -m app.migrate; then
+    abort_after_checkout "migration execution"
+fi
+MIGRATION_COMPLETED=1
+
+info "Starting services..."
+"${COMPOSE[@]}" up -d || abort_after_checkout "service startup"
+
 if verify; then
     {
         echo "timestamp=$(date -Is)"
         echo "previous_commit=$CURRENT_COMMIT"
         echo "deployed_commit=$TARGET_COMMIT"
+        echo "database_migrated=$MIGRATION_COMPLETED"
         echo "backup=$BACKUP_FILE"
     } > "$DEPLOY_RECORD"
     echo ""
@@ -134,34 +188,4 @@ if verify; then
     exit 0
 fi
 
-# --- recovery ----------------------------------------------------------------
-echo ""
-echo "=== Update FAILED ==="
-echo "Rolling code back to $CURRENT_COMMIT (database is NOT rolled back automatically)."
-git checkout --detach "$CURRENT_COMMIT"
-"${COMPOSE[@]}" build
-"${COMPOSE[@]}" up -d
-
-if verify; then
-    echo "Code rollback successful. Services healthy on $CURRENT_COMMIT."
-else
-    echo "Code rollback did not restore health. Manual intervention required."
-fi
-
-cat <<EOF
-
-Recovery procedure
-------------------
-1. Code has been returned to: $CURRENT_COMMIT
-2. Database was migrated towards $TARGET_COMMIT and is NOT automatically reverted.
-   Migrations are not assumed reversible.
-3. If the old code cannot run against the migrated schema, restore the backup:
-   - Encrypted:
-       age -d -i /path/to/offsite-age-key.txt $BACKUP_FILE | \\
-       ${COMPOSE[*]} exec -T db psql -U $POSTGRES_USER -d $POSTGRES_DB
-   - Plain SQL:
-       ${COMPOSE[*]} exec -T db psql -U $POSTGRES_USER -d $POSTGRES_DB < $BACKUP_FILE
-   Restoring replaces current data. Take a fresh backup first if the database changed.
-4. Keep the offsite private key off this server. The public key in config.env cannot decrypt backups.
-EOF
-exit 1
+abort_after_checkout "final health verification"

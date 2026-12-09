@@ -41,6 +41,12 @@ import {
         </p>
       }
 
+      @if (status()!.agent_online && status()!.printers_reachable === false) {
+        <p class="hint warn" data-testid="print-printers-unreachable">
+          {{ 'SETTINGS.PRINTING_PRINTERS_UNREACHABLE' | translate }}
+        </p>
+      }
+
       @if (status()?.update_available) {
         <div class="update-banner" data-testid="print-agent-update-banner">
           <p>{{ 'SETTINGS.PRINTING_AGENT_UPDATE' | translate }}</p>
@@ -228,6 +234,11 @@ import {
                           }
                           @if (p.source) {
                             · {{ p.source }}
+                          }
+                          @if (p.reachable === true) {
+                            <span class="online">· {{ 'SETTINGS.PRINTING_ONLINE' | translate }}</span>
+                          } @else if (p.reachable === false) {
+                            <span class="offline">· {{ 'SETTINGS.PRINTING_OFFLINE' | translate }}</span>
                           }
                         </span>
                       </div>

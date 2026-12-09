@@ -57,6 +57,34 @@ class TestRenderEscpos(unittest.TestCase):
         self.assertIn(b"RECEIPT\r\n", data)
         self.assertIn(b"\x1ba\x00", data)
 
+    def test_probe_printer_reachable(self):
+        import socket
+
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        host, port = server.getsockname()
+        try:
+            ok, error = self.mod.probe_printer_reachable(host, port, max_age=0)
+            self.assertTrue(ok, error)
+        finally:
+            server.close()
+
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        dead_port = closed.getsockname()[1]
+        closed.close()
+        ok, error = self.mod.probe_printer_reachable(host, dead_port, max_age=0)
+        self.assertFalse(ok)
+        self.assertTrue(error)
+
+    def test_dry_run_report_has_unknown_reachability(self):
+        report = self.mod.build_printer_report(dry_run=True)
+        self.assertTrue(report["dry_run"])
+        for row in report["printers"]:
+            self.assertIsNone(row["reachable"])
+            self.assertEqual(row["error"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

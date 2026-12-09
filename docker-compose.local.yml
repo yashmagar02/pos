@@ -15,7 +15,13 @@
 
 services:
   # Production settings: refuse placeholder secrets, disable /docs, secure cookies.
+  # Run the image as built: no Uvicorn auto-reload and no host source-tree mount.
   back:
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8020"]
+    volumes: !override
+      - ./back/uploads:/app/uploads
+      - ./config.env:/app/config.env:ro
+      - ./CHANGELOG.md:/app/CHANGELOG.md:ro
     environment:
       - PRODUCTION=true
       - PRODUCT_EDITION=india
@@ -79,11 +85,14 @@ services:
       - pos-network
     volumes:
       - ./certs/rootCA.pem:/certs/rootCA.pem:ro
+      # Dry-run output is inspectable on the host: tmp/print-agent/print-agent-last.txt
+      - ./tmp/print-agent:/agent/dry-run
     environment:
       - PRINT_AGENT_API_BASE=https://haproxy/api
       - SSL_CERT_FILE=/certs/rootCA.pem
       - PRINT_AGENT_TOKEN=${PRINT_AGENT_TOKEN:-}
       - PRINT_AGENT_POLL_SEC=2
+      - PRINT_AGENT_DRY_RUN_DIR=/agent/dry-run
       - KITCHEN_PRINTER_HOST=${KITCHEN_PRINTER_HOST:-}
       - KITCHEN_PRINTER_PORT=${KITCHEN_PRINTER_PORT:-9100}
       - BAR_PRINTER_HOST=${BAR_PRINTER_HOST:-}

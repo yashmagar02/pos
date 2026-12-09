@@ -154,27 +154,62 @@ LAN_IP="$(ip route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')"
 [[ -n "$LAN_IP" ]] || fail "could not detect the LAN IP; connect the server to the restaurant LAN first"
 info "Server LAN IP: $LAN_IP"
 
-if [[ -f certs/pos.local.pem && -f certs/pos.local-key.pem ]] \
-        && openssl x509 -in certs/pos.local.pem -noout -text 2>/dev/null | grep -q "DNS:haproxy"; then
+CERT_FILE="certs/pos.local.pem"
+KEY_FILE="certs/pos.local-key.pem"
+BUNDLE_FILE="certs/pos.local-bundle.pem"
+
+if [[ -f "$CERT_FILE" && -f "$KEY_FILE" ]] \
+        && openssl x509 -in "$CERT_FILE" -noout -text 2>/dev/null | grep -q "DNS:haproxy"; then
     info "Certificate already exists; keeping it."
     info "If the server IP changed, delete certs/pos.local*.pem and re-run."
 else
     info "Generating certificate (existing cert missing or without 'haproxy' SAN)..."
     mkcert -install
     mkcert \
-        -cert-file certs/pos.local.pem \
-        -key-file certs/pos.local-key.pem \
+        -cert-file "$CERT_FILE" \
+        -key-file "$KEY_FILE" \
         pos.local "*.pos.local" haproxy "$LAN_IP" 127.0.0.1 localhost
-    # Public CA certificate for terminal trust. Safe to copy to client devices.
-    cp "$(mkcert -CAROOT)/rootCA.pem" certs/rootCA.pem
-    chmod 644 certs/pos.local.pem certs/rootCA.pem
-    chmod 600 certs/pos.local-key.pem
-    info "Certificate written to certs/pos.local.pem (SAN: pos.local, *.pos.local, haproxy, $LAN_IP, 127.0.0.1, localhost)"
+    info "Certificate written to $CERT_FILE (SAN: pos.local, *.pos.local, haproxy, $LAN_IP, 127.0.0.1, localhost)"
 fi
-# Keep the public CA available for terminal trust and the print-agent TLS check,
-# including on re-runs with an existing certificate.
+
+# Keep the public CA available for terminal trust and the print-agent TLS check.
+# This is the only certificate material copied to client devices.
 cp "$(mkcert -CAROOT)/rootCA.pem" certs/rootCA.pem
-chmod 644 certs/rootCA.pem
+chmod 644 "$CERT_FILE" certs/rootCA.pem
+chmod 600 "$KEY_FILE"
+
+# HAProxy needs certificate and matching private key in one PEM (`crt`).
+umask 077
+cat "$CERT_FILE" "$KEY_FILE" > "$BUNDLE_FILE"
+umask 022
+chmod 600 "$BUNDLE_FILE"
+
+info "Validating certificate, private key and bundle..."
+openssl x509 -in "$CERT_FILE" -noout 2>/dev/null || fail "$CERT_FILE is not a valid certificate"
+openssl pkey -in "$KEY_FILE" -noout 2>/dev/null || fail "$KEY_FILE is not a valid private key"
+diff <(openssl x509 -in "$CERT_FILE" -noout -pubkey) \
+     <(openssl pkey -in "$KEY_FILE" -pubout) >/dev/null \
+    || fail "certificate and private key do not match; delete certs/pos.local*.pem and re-run"
+openssl x509 -in "$CERT_FILE" -noout -checkend 0 >/dev/null \
+    || fail "certificate is expired or not yet valid"
+openssl x509 -in "$CERT_FILE" -noout -checkhost pos.local | grep -q "does match" \
+    || fail "certificate SAN does not include pos.local"
+openssl x509 -in "$CERT_FILE" -noout -checkip "$LAN_IP" | grep -q "does match" \
+    || fail "certificate SAN does not include the server IP $LAN_IP; delete certs/pos.local*.pem and re-run"
+grep -q "BEGIN CERTIFICATE" "$BUNDLE_FILE" || fail "TLS bundle has no certificate"
+grep -q "PRIVATE KEY" "$BUNDLE_FILE" || fail "TLS bundle has no private key"
+
+HAPROXY_IMAGE="$("${COMPOSE[@]}" config --images 2>/dev/null | grep -E '(^|/)haproxy:' | head -1 || true)"
+HAPROXY_IMAGE="${HAPROXY_IMAGE:-haproxy:2.8-alpine}"
+info "Validating HAProxy configuration with $HAPROXY_IMAGE ..."
+docker run --rm \
+    --add-host pos-back:127.0.0.1 \
+    --add-host pos-ws-bridge:127.0.0.1 \
+    --add-host pos-front:127.0.0.1 \
+    -v "$PROJECT_DIR/haproxy/haproxy.local.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
+    -v "$PROJECT_DIR/certs:/certs:ro" \
+    "$HAPROXY_IMAGE" haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg \
+    || fail "HAProxy rejected the configuration or TLS bundle"
 
 # -----------------------------------------------------------------------------
 # 5. Build

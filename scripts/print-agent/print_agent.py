@@ -16,7 +16,8 @@ Environment:
   BAR_PRINTER_PORT       Port (default kitchen/receipt port)
   RECEIPT_PRINTER_HOST   Host/IP for receipt role (default same as kitchen)
   RECEIPT_PRINTER_PORT   Port (default 9100)
-  PRINT_AGENT_DRY_RUN    If 1/true, write bytes to tmp/print-agent-last.bin instead of TCP
+  PRINT_AGENT_DRY_RUN    If 1/true, write bytes to PRINT_AGENT_DRY_RUN_DIR instead of TCP
+  PRINT_AGENT_DRY_RUN_DIR Output directory for dry-run files (default repo tmp/)
   PRINT_AGENT_PROBE      If 1/true, send Epson GS I model inquiry on TCP :9100
                          (OFF by default — many printers print garbage / blank pages)
   PRINT_AGENT_PROTOCOL   Override: escpos (thermal) or plain (office/HP). Job payload
@@ -490,23 +491,30 @@ def build_printer_report(*, dry_run: bool, probe: bool = False) -> dict:
     """
     Status payload for heartbeat → Settings → Printing.
 
-    Never sends bytes to the printer unless probe=True (opt-in). Probes are
-    deduped by host:port so kitchen/bar/receipt sharing one IP hit once.
+    Reachability is a TCP connect only (no bytes sent). Model probes are opt-in
+    because many printers print garbage for GS I. Probes are deduped by
+    host:port so kitchen/bar/receipt sharing one IP hit once.
     """
     printers: list[dict] = []
     probed: dict[tuple[str, int], str] = {}
+    reachable: dict[tuple[str, int], tuple[bool | None, str]] = {}
     for role in ("kitchen", "bar", "receipt"):
         host, port = resolve_printer(role)
         model = ""
         if dry_run:
             model = "dry-run (no TCP probe)"
-        elif probe:
-            key = (host, port)
-            if key not in probed:
-                probed[key] = probe_printer_model(host, port)
-            model = probed[key]
+            up, error = None, ""
         else:
-            model = ""
+            key = (host, port)
+            if key not in reachable:
+                reachable[key] = probe_printer_reachable(host, port)
+            up, error = reachable[key]
+            if probe:
+                if key not in probed:
+                    probed[key] = probe_printer_model(host, port)
+                model = probed[key]
+            else:
+                model = ""
         printers.append(
             {
                 "role": role,
@@ -514,6 +522,8 @@ def build_printer_report(*, dry_run: bool, probe: bool = False) -> dict:
                 "port": port,
                 "model": model,
                 "source": _printer_source(role),
+                "reachable": up,
+                "error": error,
             }
         )
     return {
@@ -522,6 +532,25 @@ def build_printer_report(*, dry_run: bool, probe: bool = False) -> dict:
         "script_sha256": _script_sha256(),
         "printers": printers,
     }
+
+
+_REACH_CACHE: dict[tuple[str, int], tuple[float, bool, str]] = {}
+
+
+def probe_printer_reachable(host: str, port: int, *, max_age: float = 30.0) -> tuple[bool, str]:
+    """TCP connect test for :9100; cached so a dead printer does not stall every heartbeat."""
+    key = (host, port)
+    now = time.monotonic()
+    cached = _REACH_CACHE.get(key)
+    if cached and now - cached[0] < max_age:
+        return cached[1], cached[2]
+    try:
+        with socket.create_connection((host, port), timeout=2.0):
+            result = (True, "")
+    except OSError as exc:
+        result = (False, str(exc)[:160])
+    _REACH_CACHE[key] = (now, result[0], result[1])
+    return result
 
 
 def probe_printer_model(host: str, port: int) -> str:
@@ -607,7 +636,12 @@ def log_printer_config(*, dry_run: bool, probe: bool) -> dict:
 
 def send_to_printer(role: str, data: bytes, *, dry_run: bool) -> None:
     if dry_run:
-        out_dir = Path(__file__).resolve().parents[2] / "tmp"
+        raw_dir = _env("PRINT_AGENT_DRY_RUN_DIR")
+        if raw_dir:
+            out_dir = Path(raw_dir)
+        else:
+            script = Path(__file__).resolve()
+            out_dir = script.parents[2] / "tmp" if len(script.parents) > 2 else Path("/tmp")
         out_dir.mkdir(parents=True, exist_ok=True)
         path = out_dir / "print-agent-last.bin"
         path.write_bytes(data)

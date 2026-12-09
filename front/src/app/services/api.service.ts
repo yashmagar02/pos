@@ -1014,6 +1014,8 @@ export interface LoyaltyProgramPublic {
 
 export interface PrintBridgeStatus {
   agent_online: boolean;
+  printers_reachable?: boolean | null;
+  printers?: PrintAgentPrinterReport[];
   online_count: number;
   agent_count: number;
   last_seen_at: string | null;
@@ -1052,6 +1054,9 @@ export interface PrintAgentPrinterReport {
   port?: number;
   model?: string;
   source?: string;
+  /** TCP connect result from the agent; null in dry-run / unknown. */
+  reachable?: boolean | null;
+  error?: string;
 }
 
 export interface PrintAgentLastReport {
@@ -1071,6 +1076,8 @@ export interface PrintAgent {
   revoked_at: string | null;
   created_at?: string | null;
   online: boolean;
+  /** True only when every reported printer accepted a TCP connection. */
+  printers_reachable?: boolean | null;
   /** Hosts / model probe from the last agent heartbeat */
   last_report?: PrintAgentLastReport | null;
   agent_version?: string | null;
