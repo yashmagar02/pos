@@ -1,0 +1,215 @@
+# Cross-platform CI for the India POS.
+#
+# Linux runner = the deployment target for the shipped Docker images (if it
+# passes here, Linux customers are covered). Windows/macOS jobs validate that
+# the repository, Python sources, translation files and the Windows lifecycle
+# script parse and stay consistent - they do not run Linux containers.
+#
+# Design notes:
+# - Backend tests run against a real PostgreSQL service; migrations run first
+#   on a virgin database, then a second time to prove idempotency.
+# - The print-agent image build asserts libraqm + Noto Devanagari in the image
+#   itself (see scripts/print-agent/Dockerfile), so a shape-less image cannot
+#   pass CI.
+# - Translation parity = no orphan locale keys, valid JSON, non-empty English.
+
+name: India POS CI
+
+on:
+  push:
+    branches:
+      - india-pos-development
+  pull_request:
+    branches:
+      - india-pos-development
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: india-pos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: '3.12'
+  NODE_VERSION: '22'
+
+jobs:
+  backend:
+    name: Backend tests + migrations (PostgreSQL)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine3.23
+        env:
+          POSTGRES_USER: pos
+          POSTGRES_PASSWORD: ci_pos_password
+          POSTGRES_DB: pos
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pos -d pos"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: '5432'
+      DB_USER: pos
+      DB_PASSWORD: ci_pos_password
+      DB_NAME: pos
+      REDIS_URL: redis://127.0.0.1:6379/0
+      SECRET_KEY: ci-only-secret-key-0123456789abcdef0123456789abcdef
+      REFRESH_SECRET_KEY: ci-only-refresh-key-0123456789abcdef0123456789abcd
+      RATE_LIMIT_ENABLED: 'false'
+      PRODUCTION: 'false'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: back/requirements.txt
+
+      - name: Install backend dependencies
+        run: pip install -r back/requirements.txt
+
+      - name: Migrations on a virgin database
+        working-directory: back
+        run: python -m app.migrate
+
+      - name: Migrations are idempotent
+        working-directory: back
+        run: python -m app.migrate
+
+      - name: Backend tests (includes print-agent ESC/POS unit tests)
+        working-directory: back
+        run: python -m pytest tests -q --tb=short
+
+  print-agent:
+    name: Print agent image + RAQM/Devanagari
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build print-agent image (build asserts RAQM + Noto Devanagari)
+        run: docker build -t pos-print-agent:ci scripts/print-agent
+
+      - name: Assert shaping capability inside the built image
+        run: |
+          docker run --rm --entrypoint python pos-print-agent:ci -c "
+          import sys
+          from PIL import features
+          ok = features.check('raqm')
+          print('raqm:', ok)
+          sys.exit(0 if ok else 1)"
+          docker run --rm --entrypoint sh pos-print-agent:ci -c \
+            'test -f /usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf && echo font-ok'
+
+  frontend:
+    name: Frontend production build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: front/package-lock.json
+
+      - name: Install dependencies (lockfile, no install scripts)
+        working-directory: front
+        run: npm ci --ignore-scripts
+
+      - name: Production build
+        working-directory: front
+        run: npm run build
+        env:
+          COMMIT_HASH: ci
+
+  compose:
+    name: Compose configuration validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate base + local LAN overlay
+        run: docker compose --env-file config.env.local.example -f docker-compose.yml -f docker-compose.local.yml config -q
+
+      - name: Validate base + production overlay
+        run: docker compose --env-file config.env.example -f docker-compose.yml -f docker-compose.prod.yml config -q
+
+      - name: Validate base + dev overlay
+        run: docker compose --env-file config.env.example -f docker-compose.yml -f docker-compose.dev.yml config -q
+
+  i18n:
+    name: Translation key parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - run: node scripts/check-i18n-parity.mjs
+
+  windows:
+    name: Windows repo checks (no containers)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Python syntax (app + scripts)
+        run: python -m compileall -q back/app back/scripts
+
+      - name: PowerShell lifecycle script parses
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/pos-local.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { $errors | Format-List; exit 1 }
+
+      - name: Translation key parity
+        run: node scripts/check-i18n-parity.mjs
+
+  macos:
+    name: macOS repo checks (no containers)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Python syntax (app + scripts)
+        run: python -m compileall -q back/app back/scripts
+
+      - name: Translation key parity
+        run: node scripts/check-i18n-parity.mjs
