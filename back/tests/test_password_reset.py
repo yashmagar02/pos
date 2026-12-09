@@ -32,6 +32,8 @@ class TestPasswordReset(PgClientTestCase):
         self.session.add(self.user)
         self.session.commit()
         self.session.refresh(self.user)
+        # Capture ID to avoid expired-object access after endpoint commit
+        self.user_id = self.user.id
 
     def tearDown(self):
         from app.settings import settings
@@ -117,8 +119,8 @@ class TestPasswordReset(PgClientTestCase):
             json={"token": token, "new_password": "new-secret-88"},
         )
         self.assertEqual(r2.status_code, 200, r2.text)
-        # Re-query the user instead of refreshing the old object (which may be detached after commit)
-        user = self.session.get(models.User, self.user.id)
+        # Re-query the user instead of refreshing the old object (which may be expired after commit)
+        user = self.session.get(models.User, self.user_id)
         self.assertIsNotNone(user)
         self.assertTrue(security.verify_password("new-secret-88", user.hashed_password))
         self.assertGreaterEqual(user.token_version, 1)
