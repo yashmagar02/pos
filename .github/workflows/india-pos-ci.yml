@@ -94,6 +94,10 @@ jobs:
         working-directory: back
         run: python -m app.migrate
 
+      - name: Seed demo data for tests
+        working-directory: back
+        run: python -m app.seeds.bootstrap_demo
+
       - name: Backend tests (includes print-agent ESC/POS unit tests)
         working-directory: back
         run: python -m pytest tests -q --tb=short
