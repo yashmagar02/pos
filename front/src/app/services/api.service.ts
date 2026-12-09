@@ -1016,6 +1016,8 @@ export interface PrintBridgeStatus {
   agent_online: boolean;
   printers_reachable?: boolean | null;
   printers?: PrintAgentPrinterReport[];
+  job_counts?: Record<string, number>;
+  failed_jobs?: PrintJob[];
   online_count: number;
   agent_count: number;
   last_seen_at: string | null;
@@ -1064,6 +1066,7 @@ export interface PrintAgentLastReport {
   dry_run?: boolean;
   agent_version?: string;
   script_sha256?: string;
+  raster_mode?: 'auto' | 'off' | 'force' | string;
   printers?: PrintAgentPrinterReport[];
 }
 
@@ -5412,6 +5415,10 @@ export class ApiService {
     return this.http.post<PrintJobCreateResponse>(`${this.apiUrl}/print-jobs/test`, {
       printer_role: printerRole,
     });
+  }
+
+  retryPrintJob(jobId: number): Observable<PrintJobCreateResponse> {
+    return this.http.post<PrintJobCreateResponse>(`${this.apiUrl}/print-jobs/${jobId}/retry`, {});
   }
 
   listPrintJobs(limit = 50, status?: string): Observable<PrintJob[]> {

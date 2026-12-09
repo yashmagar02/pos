@@ -276,6 +276,9 @@ def _sanitize_agent_report(raw: dict[str, Any] | None) -> dict[str, Any] | None:
     sha = raw.get("script_sha256")
     if isinstance(sha, str) and sha.strip():
         out["script_sha256"] = sha.strip()[:64]
+    raster_mode = raw.get("raster_mode")
+    if isinstance(raster_mode, str) and raster_mode.strip():
+        out["raster_mode"] = raster_mode.strip()[:16]
     return out
 
 
@@ -337,10 +340,24 @@ def tenant_bridge_status(session: Session, tenant_id: int) -> dict[str, Any]:
     # Any online outdated agent triggers the Settings banner.
     if update_available:
         ver = {**ver, "update_available": True}
+    from sqlalchemy import func
+
+    count_rows = session.exec(
+        select(models.PrintJob.status, func.count())
+        .where(models.PrintJob.tenant_id == tenant_id)
+        .group_by(models.PrintJob.status)
+    ).all()
+    job_counts = {str(status): int(count) for status, count in count_rows}
+    failed_jobs = [
+        job_to_dict(job)
+        for job in list_jobs(session, tenant_id, limit=5, status="failed")
+    ]
     return {
         "agent_online": len(online_agents) > 0,
         "printers_reachable": printers_reachable,
         "printers": printers,
+        "job_counts": job_counts,
+        "failed_jobs": failed_jobs,
         "online_count": len(online_agents),
         "agent_count": len(agents),
         "last_seen_at": latest.isoformat() if latest else None,
@@ -632,10 +649,28 @@ def create_job(
     if role not in PRINTER_ROLES:
         # Allow custom station names later; keep common roles validated lightly.
         role = role[:32] or _default_role(jt)
+    role = role[:32]
+    if order is not None:
+        # Double-click / retried request protection: one open job per order+role.
+        # A reprint after the job is done or failed is still allowed.
+        existing = session.exec(
+            select(models.PrintJob)
+            .where(
+                models.PrintJob.tenant_id == tenant_id,
+                models.PrintJob.order_id == order.id,
+                models.PrintJob.job_type == jt,
+                models.PrintJob.printer_role == role,
+                models.PrintJob.status.in_(("pending", "claimed")),
+            )
+            .order_by(models.PrintJob.created_at.desc())
+            .limit(1)
+        ).first()
+        if existing is not None:
+            return existing
     job = models.PrintJob(
         tenant_id=tenant_id,
         job_type=jt,
-        printer_role=role[:32],
+        printer_role=role,
         status="pending",
         order_id=order.id if order else None,
         payload=body,
@@ -789,5 +824,30 @@ def complete_job(
         job.error_message = None
     session.add(job)
     touch_agent(session, agent)
+    session.refresh(job)
+    return job
+
+
+def retry_job(
+    session: Session,
+    tenant_id: int,
+    job_id: int,
+) -> models.PrintJob:
+    """Requeue a failed or cancelled job; a printed job is never re-sent silently."""
+    job = session.get(models.PrintJob, job_id)
+    if job is None or job.tenant_id != tenant_id:
+        raise HTTPException(status_code=404, detail="Print job not found")
+    if job.status not in ("failed", "cancelled"):
+        raise HTTPException(
+            status_code=400,
+            detail="Only failed or cancelled jobs can be retried",
+        )
+    job.status = "pending"
+    job.error_message = None
+    job.claimed_by_agent_id = None
+    job.claimed_at = None
+    job.completed_at = None
+    session.add(job)
+    session.commit()
     session.refresh(job)
     return job

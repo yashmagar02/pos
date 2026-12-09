@@ -19,6 +19,8 @@ with `sudo`.
 
 - One Docker Compose stack: PostgreSQL, Redis, FastAPI backend, WebSocket bridge,
   Angular frontend served by nginx, HAProxy, print agent.
+- The backend runs the built image in production mode: no Uvicorn `--reload` and no
+  host source-tree mount. Only uploads and read-only config are mounted.
 - `PRODUCTION=true` and `PRODUCT_EDITION=india`: placeholder secrets refuse boot,
   `/docs` and `/openapi.json` are disabled, platform/SaaS routes are absent.
 - Only HAProxy publishes ports. PostgreSQL and Redis are not published.
@@ -73,11 +75,15 @@ The installer performs, in order:
    It refuses to overwrite an existing `config.env`.
 4. TLS certificate for `pos.local`, `*.pos.local`, `haproxy`, the detected LAN IP,
    `127.0.0.1`, `localhost`, written to `certs/pos.local.pem` +
-   `certs/pos.local-key.pem`. The mkcert root CA is copied to `certs/rootCA.pem`
-   for terminal trust.
+   `certs/pos.local-key.pem`. The installer assembles
+   `certs/pos.local-bundle.pem` (certificate + private key) for HAProxy, checks
+   that the key matches the certificate and the SAN includes `pos.local` and the
+   LAN IP, then runs `haproxy -c` against the generated config before starting.
+   The mkcert root CA is copied to `certs/rootCA.pem` for terminal trust.
 5. Image build.
 6. `db` + `redis` start, wait for PostgreSQL readiness, `python -m app.migrate`.
-7. Full stack start and health verification (API, frontend, database).
+7. Full stack start and health verification (API, frontend, database, TLS bundle,
+   print-agent container / heartbeat / printer reachability).
 
 If any critical verification fails, the installer exits non-zero.
 
@@ -125,10 +131,12 @@ Files:
 
 - `certs/pos.local.pem` - certificate (public)
 - `certs/pos.local-key.pem` - private key, mode 600
-- `certs/rootCA.pem` - mkcert root CA, public; distribute to terminals
+- `certs/pos.local-bundle.pem` - certificate + private key, mode 600, read by HAProxy
+- `certs/rootCA.pem` - mkcert root CA, public; the only file distributed to terminals
 
-HAProxy reads `/certs/pos.local.pem`, which contains the private key. Do not chmod
-the key world-readable to "fix" a permission error; keep it root-only.
+HAProxy reads `/certs/pos.local-bundle.pem` through `ssl crt`. Do not chmod the
+key or bundle world-readable to "fix" a permission error; keep them root-only.
+The installer validates the bundle and runs `haproxy -c` before services start.
 
 Terminal trust, once per device:
 
@@ -183,10 +191,16 @@ Behaviour:
 5. Starts db/redis, waits for readiness, runs migrations, starts the stack.
 6. Verifies `/api/health`; writes `backups/last-deploy.txt`.
 
-If verification fails, the script returns the **code** to the previous commit and
+Code rollback is attempted for every failure after checkout: image build,
+database readiness, migration execution, service startup, and final health
+verification. The script returns the **code** to the previous commit and
 rebuilds. It does **not** roll back the database: migrations are not assumed
-reversible. The recovery steps and restore commands are printed, and the backup
-path is preserved. Never delete volumes to recover.
+reversible. The recovery output says whether no migration started, a migration
+may have been partially applied, or migrations completed, and keeps the backup
+path. Never delete volumes to recover.
+
+The failure paths are exercised without Docker by
+`bash scripts/tests/test-update-local-guards.sh`.
 
 ### Restore drill (manual, required before go-live)
 
@@ -237,8 +251,18 @@ Server firewall:
 - Reaches printers by LAN IP on port 9100; no host networking.
 - If the printer is on a different VLAN/subnet, routing/firewall must allow the
   Docker bridge range to reach it.
-- ESC/POS output for Epson TM-T88VII and TM-m30III is designed but **not tested on
-  hardware**. Devanagari raster printing is **not implemented/tested**.
+- Printers per role are configured in `config.env`: `KITCHEN_PRINTER_HOST/PORT`,
+  `BAR_PRINTER_HOST/PORT`, `RECEIPT_PRINTER_HOST/PORT`. Paper width and protocol
+  are tenant settings (Settings -> Printing).
+- Heartbeats report a TCP reachability result per printer (no bytes sent). The
+  UI and `./health-check-local.sh` distinguish container running, authenticated
+  heartbeat, and printer reachability.
+- Dry-run mode writes the exact bytes to `tmp/print-agent/print-agent-last.bin`
+  and a readable preview to `tmp/print-agent/print-agent-last.txt`.
+- Devanagari (Hindi/Marathi) uses a raster bitmap path (`PRINT_AGENT_RASTER=auto`)
+  with Noto Sans Devanagari in the container. The code path and dry-run output are
+  tested; **physical printer output is not tested**. ESC/POS output for Epson
+  TM-T88VII and TM-m30III is designed but **not tested on hardware**.
 
 ---
 

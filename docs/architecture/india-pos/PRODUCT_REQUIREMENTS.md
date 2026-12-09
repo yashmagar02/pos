@@ -160,12 +160,12 @@ Legend for **State**: `exists` = verified in current code, `partial` = exists bu
 
 | ID | Requirement | State | Current evidence | Target |
 |----|-------------|-------|------------------|--------|
-| FR-PRT-01 | Queue print jobs server-side and deliver them to LAN printers reliably | exists | `PrintJob`, `back/app/print_service.py`, `scripts/print-agent/print_agent.py` | Keep queue; add LAN-direct delivery path |
-| FR-PRT-02 | Support 58 mm (32 col) and 80 mm (48 col) thermal printers | exists | `print_agent.py` width handling | Keep; add Devanagari capability check |
-| FR-PRT-03 | Print kitchen tickets per station, with reprint and duplicate suppression | exists | `printer_role`, job types | Keep |
-| FR-PRT-04 | Print GST receipt with QR and invoice number | partial | Receipt template exists for Spain | India template |
-| FR-PRT-05 | Open cash drawer on cash settlement | new | Explicitly out of scope upstream | Add via ESC/POS kick command |
-| FR-PRT-06 | Printing works when WAN is down and the backend is on the LAN | partial | Agent polls backend over HTTPS | Local agent or backend-direct printing |
+| FR-PRT-01 | Queue print jobs server-side and deliver them to LAN printers reliably | exists | `PrintJob`, `back/app/print_service.py`, `scripts/print-agent/print_agent.py` | Queue, heartbeat, claim/complete, failure ack, retry endpoint, reachability report (M8a) |
+| FR-PRT-02 | Support 58 mm (32 col) and 80 mm (48 col) thermal printers | exists | `print_agent.py` width handling, tenant paper setting | Keep; raster path for Devanagari behind `PRINT_AGENT_RASTER` |
+| FR-PRT-03 | Print kitchen tickets per station, with reprint and duplicate suppression | exists | `printer_role`, job types, open-job dedupe | Duplicate pending/claimed job per order+role is suppressed; failed jobs retry from the queue UI |
+| FR-PRT-04 | Print GST receipt with QR and invoice number | partial | Receipt template exists for Spain | India template; GST legal activation pending CA decisions |
+| FR-PRT-05 | Open cash drawer on cash settlement | new | Explicitly out of scope upstream | Add via ESC/POS kick command; not implemented |
+| FR-PRT-06 | Printing works when WAN is down and the backend is on the LAN | partial | Agent polls the local backend over HTTPS | LAN path exists; WAN-disabled print test not run |
 
 ### 4.8 Inventory
 
@@ -231,7 +231,7 @@ Legend for **State**: `exists` = verified in current code, `partial` = exists bu
 | NFR-SEC-01 | No critical or high exploitable vulnerability in shipped runtime | Zero known high in shipped path | Dependency audit in CI |
 | NFR-SEC-02 | Least privilege for DB and container users | Non-superuser app role | Deployment review |
 | NFR-I18N-01 | No untranslated hard-coded user-facing string in pilot flows | Zero in en, hi, mr for pilot screens | i18n lint or manual checklist |
-| NFR-I18N-02 | Devanagari legibility on thermal print | Readable at 58 mm | Physical test print |
+| NFR-I18N-02 | Devanagari legibility on thermal print | Readable at 58 mm | Raster path implemented and dry-run tested; **physical test print not run** |
 | NFR-A11Y-01 | Keyboard reachable billing flow, visible focus, contrast AA | WCAG 2.1 AA for staff screens | Manual audit plus axe scan |
 | NFR-LIC-01 | AGPL compliance | Source offer and notices shipped | Release checklist |
 | NFR-OPS-01 | No Internet required to start the stack | Cold start on isolated LAN | Isolation test |

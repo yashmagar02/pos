@@ -57,6 +57,19 @@ Generated config check:
 The generated secrets were written to `tmp/` only (git-ignored) and are not in
 this report.
 
+## Part C.1 - M7b.1 corrections (software verified)
+
+| Check | Label | Evidence |
+|-------|-------|----------|
+| HAProxy TLS bundle assembled and validated | **Designed only** (logic) / **Not tested** (runtime) | `install-local.sh` checks cert/key match, expiry, SANs and runs `haproxy -c`; no host |
+| HAProxy reads single PEM bundle | **Simulated** | `haproxy.local.cfg` uses `ssl crt /certs/pos.local-bundle.pem`; `docker compose config` OK |
+| Backend runs production command (no `--reload`) | **Simulated** | Compose config shows `uvicorn app.main:app --host 0.0.0.0 --port 8020` |
+| Backend source-tree mount removed | **Simulated** | Compose config shows only uploads + read-only `config.env`/`CHANGELOG.md` |
+| Update rollback for build/db/migration/startup/health | **Verified in clean local environment** | `bash scripts/tests/test-update-local-guards.sh` all cases pass with fake git/docker/curl |
+| Recovery message distinguishes migration state | **Verified in clean local environment** | guards assert "No migration was started" / "MAY have been" / "migrations COMPLETED" |
+| Split print health (container / heartbeat / printers) | **Simulated** | `health-check-local.sh` logic; no running stack |
+| Printer reachability in heartbeat | **Verified in clean local environment** | agent unit test + backend test (backend test needs PostgreSQL: **Not tested** here) |
+
 ## Part D - LAN acceptance from a separate client
 
 | Check | Label |

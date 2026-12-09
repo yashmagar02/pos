@@ -90,9 +90,36 @@ Label: **Designed only**.
 
 ## Residual risks
 
-- HAProxy must read `certs/pos.local.pem` as root; this is assumed but not tested
-  against the official `haproxy:2.8-alpine` entrypoint.
-- `!reset` port overrides require Compose v2.24+; documented.
+- HAProxy bundle permissions and the official `haproxy:2.8-alpine` entrypoint are
+  exercised by `haproxy -c` at install time, but a full TLS handshake has not been
+  run on a clean host.
+- `!reset`/`!override` port overrides require Compose v2.24+; documented.
 - Certificate regeneration is manual when the server LAN IP changes.
 - No WAN-disabled or separate-client test was run.
 - Backup restore is documented but not drilled.
+
+## M7b.1 corrections (follow-up)
+
+1. **HAProxy TLS bundle.** `install-local.sh` keeps the certificate and key
+   separate, assembles `certs/pos.local-bundle.pem` (certificate + key, mode 600)
+   for `ssl crt`, validates the key/certificate match, expiry and SANs, and runs
+   `haproxy -c` in the configured image before building or starting the stack.
+   `certs/rootCA.pem` remains the only file copied to terminals.
+2. **Production backend.** `docker-compose.local.yml` overrides the backend
+   command (no `--reload`) and replaces the source-tree mount with uploads plus
+   read-only `config.env`/`CHANGELOG.md`. The base development profile is
+   unchanged; migrations still run through a one-off backend container.
+3. **Update failure handling.** `update-local.sh` rolls code back for build,
+   database-readiness, migration, startup and health failures. Recovery output
+   distinguishes "no migration started", "migration may be partially applied" and
+   "migrations completed"; the backup is preserved and database rollback is never
+   claimed. Failure paths are covered by
+   `scripts/tests/test-update-local-guards.sh` (fake git/docker/curl).
+4. **Print health.** Heartbeats now include a TCP reachability result per printer.
+   `health-check-local.sh` reports container running, authenticated heartbeat and
+   printer reachability separately; the UI shows unreachable printers.
+
+Evidence: `bash -n` clean; Compose config parse clean; HAProxy/backend changes
+inspected; update guards pass with fake commands. Runtime install and physical TLS
+handshake: **Not tested** (no Docker daemon, no clean host).
+
