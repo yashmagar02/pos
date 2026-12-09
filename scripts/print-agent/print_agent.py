@@ -47,6 +47,7 @@ import importlib.util
 import json
 import os
 import socket
+import ssl
 import sys
 import time
 import urllib.error
@@ -141,7 +142,13 @@ def _request(method: str, url: str, token: str, body: dict | None = None) -> obj
         data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=_headers(token), method=method)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        # Use custom SSL context for HTTPS with local CA
+        context = None
+        if url.startswith("https://"):
+            cafile = os.environ.get("SSL_CERT_FILE")
+            if cafile and Path(cafile).is_file():
+                context = ssl.create_default_context(cafile=cafile)
+        with urllib.request.urlopen(req, timeout=30, context=context) as resp:
             raw = resp.read().decode("utf-8")
             if not raw:
                 return None
