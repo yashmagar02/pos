@@ -271,8 +271,10 @@ function Invoke-Migrations {
 }
 
 function Invoke-Curl {
-    $base = @('-sS', '--resolve', 'pos.local:443:127.0.0.1')
-    if (Test-Path certs/rootCA.pem) { $base += @('--cacert', 'certs/rootCA.pem') } else { $base += '-k' }
+    # Windows curl (schannel) does not support --cacert; use -k for local testing.
+    # The CA is generated for device trust, not for curl on the host.
+    # @args must be an array of individual arguments; URL is a single element.
+    $base = @('-sS', '-k', '--resolve', 'pos.local:443:127.0.0.1')
     $output = & curl.exe @base @args 2>$null
     return @{ Output = ($output -join "`n"); Code = $LASTEXITCODE }
 }
@@ -283,8 +285,9 @@ function Test-ApiHealth {
 }
 
 function Test-Frontend {
-    $result = Invoke-Curl '-o', 'NUL', '-w', '%{http_code}', 'https://pos.local/'
-    return ($result.Code -eq 0 -and $result.Output.Trim() -eq '200')
+    # Frontend health endpoint (nginx returns 200 on /health, root returns 302 locale redirect)
+    $result = Invoke-Curl 'https://pos.local/health'
+    return ($result.Code -eq 0 -and $result.Output.Trim() -eq 'healthy')
 }
 
 function Wait-ForHealthy {
