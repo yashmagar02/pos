@@ -19766,10 +19766,12 @@ def create_payment_intent(
         else:
             metadata["order_channel"] = models.OrderChannel.satisfecho_delivery.value
 
+        # Import settings at function scope (needed for stripe_currency fallback in both crypto and non-crypto paths)
+        from app.settings import settings
+
         # Check WAN connectivity before attempting external Stripe call
         # Only applies to online payments (not crypto which is handled differently)
         if not is_crypto:
-            from app.settings import settings
             # Quick WAN probe with short timeout
             wan_reachable = False
             try:
