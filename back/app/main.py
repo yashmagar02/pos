@@ -1147,6 +1147,56 @@ def health_db(session: Session = Depends(get_session)) -> dict:
         raise HTTPException(status_code=503, detail=f"Database error: {e}")
 
 
+def _local_backup_status() -> str:
+    """
+    Return local backup status by checking for a verified backup archive.
+    
+    States:
+    - "available": at least one verified backup exists (checksum matches)
+    - "stale": backup exists but is older than 48 hours
+    - "unconfigured": no backup directory or no archives
+    - "failed": backup directory exists but latest archive failed verification
+    """
+    import os
+    from pathlib import Path
+    
+    backup_root = Path(os.getenv("BACKUP_ROOT", "/var/lib/pos/backups"))
+    daily_dir = backup_root / "daily"
+    
+    if not daily_dir.exists():
+        return "unconfigured"
+    
+    # Find the most recent backup archive
+    archives = sorted(daily_dir.glob("pos-backup-*.tar.enc"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not archives:
+        return "unconfigured"
+    
+    latest = archives[0]
+    sha_file = latest.with_suffix(latest.suffix + ".sha256")
+    
+    if not sha_file.exists():
+        return "failed"
+    
+    # Verify checksum
+    try:
+        with open(sha_file, "r") as f:
+            expected = f.read().strip().split()[0]
+        import hashlib
+        actual = hashlib.sha256(latest.read_bytes()).hexdigest()
+        if expected != actual:
+            return "failed"
+    except Exception:
+        return "failed"
+    
+    # Check age
+    import time
+    age_hours = (time.time() - latest.stat().st_mtime) / 3600
+    if age_hours > 48:
+        return "stale"
+    
+    return "available"
+
+
 @app.get("/system/capabilities")
 def get_system_capabilities(
     session: Session = Depends(get_session),
@@ -1217,8 +1267,8 @@ def get_system_capabilities(
     else:
         providers["remote_backup"] = "not_configured"
 
-    # Local backup capability
-    providers["local_backup"] = "available"
+    # Local backup capability - only "available" if a verified backup exists
+    providers["local_backup"] = _local_backup_status()
 
     # Determine offline tier
     if wan_status == "reachable":
