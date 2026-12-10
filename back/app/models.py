@@ -395,7 +395,7 @@ class Tenant(SQLModel, table=True):
 class User(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     email: str = Field(unique=True, index=True)
-    hashed_password: str
+    hashed_password: str = Field(exclude=True)  # Never serialized in API responses
     full_name: str | None = None
     token_version: int = Field(default=0)  # Increment to invalidate all tokens
     # DB type is user_role (migrations); SQLAlchemy default would be userrole — bind explicitly.
