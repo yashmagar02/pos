@@ -16553,6 +16553,8 @@ def create_offline_cash_order_endpoint(
         notes=body.notes,
         customer_name=body.customer_name,
         payment_intent=body.payment_intent or "cash",
+        device_id=body.device_id,
+        client_created_at=body.client_created_at,
     )
     if not order:
         detail = outcome.get("detail", "create_failed")
@@ -16574,6 +16576,15 @@ def create_offline_cash_order_endpoint(
             raise HTTPException(status_code=400, detail="Order must have at least one item")
         if str(detail).startswith("product_not_found"):
             raise HTTPException(status_code=400, detail=f"Product not found: {detail.split(':', 1)[-1]}")
+        if detail == "idempotency_payload_conflict":
+            # Same key, different sale. Never silently accept: staff must resolve it.
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This queued sale reuses an idempotency key with different contents. "
+                    f"Order {outcome.get('order_id')} was already recorded for that key."
+                ),
+            )
         if detail == "idempotency_orphan":
             raise HTTPException(status_code=409, detail="Idempotency key refers to a missing order")
         raise HTTPException(status_code=400, detail=str(detail))

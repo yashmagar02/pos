@@ -206,6 +206,106 @@ class TestOfflineCashOrderApi(PgClientTestCase):
         )
         self.assertEqual(bad.status_code, 400, bad.text)
 
+    def test_same_key_different_payload_returns_conflict(self) -> None:
+        """M9.2 / Q-01: a replayed key must not silently accept different contents."""
+        headers = _bearer_headers(self.owner)
+        first = self.client.post(
+            "/orders/offline-cash", json=self._payload(), headers=headers
+        )
+        self.assertEqual(first.status_code, 200, first.text)
+        oid = first.json()["order_id"]
+
+        changed = {
+            **self._payload(),
+            "items": [{"product_id": self.product.id, "quantity": 5}],
+        }
+        second = self.client.post(
+            "/orders/offline-cash", json=changed, headers=headers
+        )
+        self.assertEqual(second.status_code, 409, second.text)
+        self.assertIn("different contents", second.json()["detail"])
+        self.assertIn(str(oid), second.json()["detail"])
+
+        # The original order is untouched and no second order exists.
+        orders = self.session.exec(
+            select(models.Order).where(models.Order.tenant_id == self.tenant.id)
+        ).all()
+        self.assertEqual(len(orders), 1)
+        items = self.session.exec(
+            select(models.OrderItem).where(models.OrderItem.order_id == oid)
+        ).all()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].quantity, 2)
+
+    def test_same_key_changed_payment_intent_is_conflict(self) -> None:
+        """cash → card under the same key is a different sale, not a replay."""
+        headers = _bearer_headers(self.owner)
+        first = self.client.post(
+            "/orders/offline-cash",
+            json=self._payload(key="offline-intent-switch-1"),
+            headers=headers,
+        )
+        self.assertEqual(first.status_code, 200, first.text)
+
+        second = self.client.post(
+            "/orders/offline-cash",
+            json={
+                **self._payload(key="offline-intent-switch-1"),
+                "payment_intent": "card",
+            },
+            headers=headers,
+        )
+        self.assertEqual(second.status_code, 409, second.text)
+
+    def test_device_id_and_client_time_recorded_as_metadata(self) -> None:
+        """M9.2 / Q-02: attribution stored, server clock stays authoritative."""
+        headers = _bearer_headers(self.owner)
+        client_time = "2020-01-01T00:00:00+00:00"
+        r = self.client.post(
+            "/orders/offline-cash",
+            json={
+                **self._payload(key="offline-device-attr-1"),
+                "device_id": "term-abc123",
+                "client_created_at": client_time,
+            },
+            headers=headers,
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        oid = r.json()["order_id"]
+
+        ledger = self.session.exec(
+            select(models.OfflineOrderIdempotency).where(
+                models.OfflineOrderIdempotency.tenant_id == self.tenant.id,
+                models.OfflineOrderIdempotency.idempotency_key == "offline-device-attr-1",
+            )
+        ).first()
+        assert ledger is not None
+        self.assertEqual(ledger.device_id, "term-abc123")
+        self.assertIsNotNone(ledger.client_created_at)
+        self.assertEqual(len(ledger.payload_fingerprint or ""), 64)
+
+        # Server clock wins: a 2020 device timestamp cannot backdate the order.
+        order = self.session.get(models.Order, oid)
+        assert order is not None
+        self.assertGreater(order.created_at.year, 2020)
+
+    def test_device_id_is_not_an_idempotency_substitute(self) -> None:
+        """Two sales from one device need two keys and produce two orders."""
+        headers = _bearer_headers(self.owner)
+        for key in ("offline-device-key-a", "offline-device-key-b"):
+            r = self.client.post(
+                "/orders/offline-cash",
+                json={**self._payload(key=key), "device_id": "term-abc123"},
+                headers=headers,
+            )
+            self.assertEqual(r.status_code, 200, r.text)
+        count = len(
+            self.session.exec(
+                select(models.Order).where(models.Order.tenant_id == self.tenant.id)
+            ).all()
+        )
+        self.assertEqual(count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

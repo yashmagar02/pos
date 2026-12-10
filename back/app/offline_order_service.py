@@ -1,7 +1,9 @@
-"""Staff offline sale → online sync with idempotency (#319, #333)."""
+"""Staff offline sale → online sync with idempotency (#319, #333, M9.2)."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import date, datetime, timezone
 
 from sqlmodel import Session, select
@@ -19,6 +21,43 @@ def _is_take_away_table(table: models.Table | None) -> bool:
     return (table.name or "").strip().lower() in TAKE_AWAY_TABLE_NAMES
 
 
+def payload_fingerprint(
+    *,
+    table_id: int,
+    payment_intent: str,
+    lines: list[dict],
+    customer_name: str | None,
+    notes: str | None,
+) -> str:
+    """Stable SHA-256 of the sale intent, so a replayed key can be compared.
+
+    Only fields the server resolves the order from are included; prices are not,
+    because the client never sends prices.
+    """
+    canonical = json.dumps(
+        {
+            "table_id": int(table_id),
+            "payment_intent": payment_intent,
+            "customer_name": (customer_name or "").strip(),
+            "notes": (notes or "").strip(),
+            "items": sorted(
+                (
+                    {
+                        "product_id": int(line.get("product_id") or 0),
+                        "quantity": int(line.get("quantity") or 0),
+                        "notes": (line.get("notes") or "").strip(),
+                    }
+                    for line in lines
+                ),
+                key=lambda it: (it["product_id"], it["notes"], it["quantity"]),
+            ),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def create_offline_cash_order(
     session: Session,
     *,
@@ -30,6 +69,8 @@ def create_offline_cash_order(
     notes: str | None = None,
     customer_name: str | None = None,
     payment_intent: str = "cash",
+    device_id: str | None = None,
+    client_created_at: datetime | None = None,
 ) -> tuple[models.Order | None, dict]:
     """
     Sync a staff sale queued while offline.
@@ -38,7 +79,11 @@ def create_offline_cash_order(
       - cash: paid cash order (idempotent).
       - card: unpaid order; collect card online after reconnect (no PAN/CVV stored).
 
-    Idempotent on (tenant_id, idempotency_key): replay returns the existing order.
+    Idempotent on (tenant_id, idempotency_key): a replay with the *same* payload
+    returns the existing order; the same key with a *different* payload returns
+    ``idempotency_payload_conflict`` (M9.2). ``device_id`` and
+    ``client_created_at`` are recorded as metadata only - server timestamps win.
+
     lines: [{"product_id": int, "quantity": int, "notes": str|None}].
 
     Fiscal / VeriFactu numbering is never allocated here — issue invoices online after pay.
@@ -51,6 +96,14 @@ def create_offline_cash_order(
     if intent not in VALID_PAYMENT_INTENTS:
         return None, {"status": "error", "detail": "invalid_payment_intent"}
 
+    fingerprint = payload_fingerprint(
+        table_id=table_id,
+        payment_intent=intent,
+        lines=lines,
+        customer_name=customer_name,
+        notes=notes,
+    )
+
     existing = session.exec(
         select(models.OfflineOrderIdempotency).where(
             models.OfflineOrderIdempotency.tenant_id == tenant_id,
@@ -58,6 +111,14 @@ def create_offline_cash_order(
         )
     ).first()
     if existing:
+        # shortcut: rows created before M9.2 have no fingerprint, so a payload
+        # change under that key is still accepted; backfill is impossible.
+        if existing.payload_fingerprint and existing.payload_fingerprint != fingerprint:
+            return None, {
+                "status": "error",
+                "detail": "idempotency_payload_conflict",
+                "order_id": existing.order_id,
+            }
         order = session.get(models.Order, existing.order_id)
         if order and order.tenant_id == tenant_id and order.deleted_at is None:
             return order, {
@@ -154,6 +215,9 @@ def create_offline_cash_order(
         tenant_id=tenant_id,
         idempotency_key=key,
         order_id=order.id,
+        payload_fingerprint=fingerprint,
+        device_id=(device_id or "").strip()[:64] or None,
+        client_created_at=client_created_at,
         created_at=now,
     )
     session.add(ledger)
