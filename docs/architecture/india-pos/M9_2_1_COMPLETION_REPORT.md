@@ -49,6 +49,23 @@ payment confirmation rules.
 | i18n parity | OK incl. the new key in en/hi/mr |
 | One-off crawl of 72 parameterless GET routes as owner | 0 leaks, 0 errors |
 
+### CI (GitHub Actions, `india-pos-development`)
+
+| Job | Result |
+|-----|--------|
+| Backend tests + migrations (PostgreSQL), 824+ tests | PASS |
+| Frontend production build | PASS |
+| Print agent image + RAQM/Devanagari | PASS |
+| Compose configuration validation | PASS |
+| Translation key parity | PASS |
+| Windows repo checks | PASS |
+| macOS repo checks | CANCELLED - the job started, executed no step and was cancelled by the runner environment after ~15 min (no macOS runner available for this account). Same state as the M9.2 baseline; not a code failure and not counted as passed. |
+
+A pre-existing flaky backend assertion was fixed while chasing the first red run:
+`test_local_config_generation.py` compared substrings, so a generated
+`REFRESH_SECRET_KEY` that happened to start with `x` looked like the placeholder
+`SECRET_KEY=x`. It now compares whole lines.
+
 Not executed, and therefore not claimed: physical WAN isolation, printer output,
 KDS, tablet, real Stripe test-mode keys, macOS/Linux clean-host installs.
 
