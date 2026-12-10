@@ -4,10 +4,14 @@
  * See docs/0063-offline-capable-client.md.
  */
 
-export const OFFLINE_IDB_NAME = 'pos_offline_v1';
+import {
+  OFFLINE_IDB_NAME,
+  OFFLINE_MENU_STORE,
+  openOfflineDb,
+} from './offline-idb';
+
 export const OFFLINE_IDB_STORE = 'menu_cache';
 export const OFFLINE_IDB_KEY = 'staff_menu';
-
 export interface OfflineMenuCacheRecord {
   tenant_id: number | null;
   products: { id: number; name: string; price_cents: number }[];
@@ -16,21 +20,7 @@ export interface OfflineMenuCacheRecord {
 }
 
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (typeof indexedDB === 'undefined') {
-      reject(new Error('IndexedDB unavailable'));
-      return;
-    }
-    const req = indexedDB.open(OFFLINE_IDB_NAME, 1);
-    req.onerror = () => reject(req.error ?? new Error('IndexedDB open failed'));
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(OFFLINE_IDB_STORE)) {
-        db.createObjectStore(OFFLINE_IDB_STORE);
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-  });
+  return openOfflineDb();
 }
 
 export async function readOfflineMenuCache(): Promise<OfflineMenuCacheRecord | null> {

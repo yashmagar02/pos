@@ -20,6 +20,7 @@
     "debug:reservations:public": "node scripts/debug-reservations-public.mjs",
     "test:register": "node scripts/test-register.mjs",
     "test:demo-data": "node scripts/test-demo-data.mjs",
+    "test:offline-queue": "node scripts/test-offline-queue.mjs",
     "test:tables-page": "node scripts/test-tables-page.mjs",
     "test:tables-qr-labels": "node scripts/test-tables-qr-labels.mjs",
     "test:table-active-duration": "node scripts/test-table-active-duration.mjs",

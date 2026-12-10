@@ -4022,6 +4022,7 @@ export class ApiService {
     notes?: string;
     client_created_at?: string;
     payment_intent?: 'cash' | 'card';
+    device_id?: string;
   }): Observable<{
     status: string;
     order_id: number;
