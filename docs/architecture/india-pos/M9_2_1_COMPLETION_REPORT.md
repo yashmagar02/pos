@@ -71,6 +71,9 @@ push (`49e5e64d0`), which changes no code - so the cancellation is the runner, n
 this milestone. Later documentation-only commits (M10 plan) do not change this
 result.
 
+M10.1 implementation push (`003d667eb`) also produced 6-pass / macOS-cancelled,
+confirming the backend tests (now 87 including 9 new backup-status tests) all pass.
+
 Not executed, and therefore not claimed: physical WAN isolation, printer output,
 KDS, tablet, real Stripe test-mode keys, macOS/Linux clean-host installs.
 
