@@ -125,6 +125,9 @@ import { ApiService } from '../services/api.service';
               <dd>{{ lastSyncLabel() || ('OFFLINE.QUEUE_NEVER' | translate) }}</dd>
             </div>
           </dl>
+          <p class="offline-queue-warning" role="note">
+            {{ 'OFFLINE.QUEUE_STORAGE_WARNING' | translate }}
+          </p>
         </div>
 
         <table class="offline-queue-table">
@@ -289,12 +292,16 @@ import { ApiService } from '../services/api.service';
       font-size: 0.875rem;
       font-weight: 600;
     }
+    .offline-queue-warning {
+      margin: 0.5rem 0 0;
+      font-size: 0.8rem;
+      color: #92400e;
+    }
     .offline-queue-summary dl {
       display: flex;
       flex-wrap: wrap;
       gap: 0.35rem 1.25rem;
-      margin: 0;
-      font-size: 0.75rem;
+      margin: 0;      font-size: 0.75rem;
     }
     .offline-queue-summary dl > div {
       display: flex;

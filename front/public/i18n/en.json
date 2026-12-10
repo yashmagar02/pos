@@ -3576,6 +3576,7 @@
     "QUEUE_OLDEST": "Oldest pending",
     "QUEUE_NONE": "none",
     "QUEUE_LAST_SYNC": "Last sync",
+    "QUEUE_STORAGE_WARNING": "Do not clear browser data or reset this device while sales are waiting to sync: unsynced sales live in this browser and cannot be recovered.",
     "QUEUE_NEVER": "never",
     "QUEUE_REF": "Ref",
     "QUEUE_CREATED_DEVICE": "Created (device time)",
