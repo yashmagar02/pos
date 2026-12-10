@@ -279,6 +279,7 @@ Split into four sub-milestones; see `M9_2_GAP_ANALYSIS.md` and `M9_2_IMPLEMENTAT
 | M9.0 | Architecture corrections: single WAN detector, capability document contract, IndexedDB authority | Delivered |
 | M9.1 | WAN-independent core: three-state connectivity UX, server-side payment gate for card, crypto and Revolut | Delivered |
 | M9.2 | Browser queue reliability: payload-conflict detection, tenant stamping, cross-tab safety, stale claims, queue dashboard, en/hi/mr | Delivered |
+| M9.2.1 | Hardening and acceptance closure: API response-secret audit + fix, Stripe idempotency review + fix, server-down and storage-loss tests, field acceptance procedure, completion reports | Delivered (automated evidence only; physical acceptance pending) |
 | M9.3 | Payment and external resilience: provider outage handling, queued email/backup, reconciliation report | Pending |
 
 | Field | Content |
@@ -292,9 +293,9 @@ Split into four sub-milestones; see `M9_2_GAP_ANALYSIS.md` and `M9_2_IMPLEMENTAT
 | **Frontend impact** | Banners, queue screen, disabled payment methods, failure reporting |
 | **Security impact** | Queue tamper resistance, token expiry handling, tenant stamping |
 | **Dependencies** | M7 |
-| **Tests** | OF-01 to OF-16 from `OFFLINE_ARCHITECTURE.md`; automated: `test_wan_payment_gating.py`, `test_offline_cash_order.py`, `test-offline-queue.mjs` |
+| **Tests** | OF-01 to OF-16 from `OFFLINE_ARCHITECTURE.md`; automated: `test_wan_payment_gating.py`, `test_offline_cash_order.py`, `test-offline-queue.mjs`, `test-offline-queue-server-down.mjs`, `test-offline-queue-storage-loss.mjs`; security: `test_api_response_secrets.py`; idempotency: `test_payment_idempotency.py` |
 | **Acceptance criteria** | WAN-blocked shift completes with no lost sale and no attempted provider call; queue syncs exactly once |
-| **Definition of done** | Merged; chaos test recorded; runbook updated. **Not yet met:** physical WAN-isolation run and printer/tablet acceptance are outstanding |
+| **Definition of done** | Merged; chaos test recorded; runbook updated. **Not yet met:** physical WAN-isolation run and printer/tablet acceptance are outstanding (M9-ACC-01, HW-01, HW-02, XP-03) |
 | **Complexity** | L |
 
 ### M10 - Backup, restore, and offline updates

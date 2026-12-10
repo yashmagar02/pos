@@ -75,6 +75,35 @@ Offline sale UI ──enqueue──►    IndexedDB order_queue (per item)
 5. Same key with a changed payload → `409 idempotency_payload_conflict`; the queue marks the item `failed` and shows the original order id. Never auto-accepted.
 6. Do **not** invent a second client-side “local order id” as the business key - only the idempotency key + server `order_id` after sync.
 
+## Browser data loss and server-down recovery (M9.2.1)
+
+The queue lives in this browser's IndexedDB (`pos_offline_v1`). It is durable
+across reloads, browser restarts and server restarts, but it is **not** backed up
+anywhere: clearing site data, using "clear browsing data", resetting or
+re-imaging the device, or a lost/stolen terminal destroys every unsynced sale.
+The queue panel shows that warning while anything is pending.
+
+**Operator procedure if site data was cleared and a sale is missing:**
+
+1. Do not re-enter the sale as a second order until the first is ruled out -
+   check `/staff/orders` and the day's list for an order matching the table,
+   items and amount.
+2. Check the paper trail: a printed receipt or KOT, the handwritten order pad, the
+   kitchen ticket rail.
+3. If nothing reached the server, re-enter the sale once, with a note, and record
+   it in the shift handover; the till and the paper must agree at day close.
+4. Report the loss (terminal, time, amount) to the manager. It is an operational
+   incident, not a recoverable data event.
+
+**Browser refresh while the local server is down** sends staff to `/login` (the
+session identity is memory-only and cannot be re-fetched). The queued sales are
+not lost: after the server returns, log in, open `/staff/orders`, and the queue
+syncs automatically. Do not clear anything while waiting for the server.
+
+Evidence: `front/scripts/test-offline-queue-server-down.mjs` (19 checks) and
+`front/scripts/test-offline-queue-storage-loss.mjs` (8 checks); see
+`docs/architecture/india-pos/M9_2_1_FIELD_ACCEPTANCE_REPORT.md`.
+
 ## Phases (beyond current ship)
 
 1. Service worker + IndexedDB for menu assets - **shipped** ([#461](https://github.com/satisfecho/pos/issues/461); keep cash + deferred-card paths; no PAN/CVV; no offline fiscal).

@@ -1,6 +1,6 @@
 # India POS - Pending Decisions
 
-**Updated:** M8a.1 (printing software delivered; hardware still pending). **M7b Windows 11 runtime acceptance completed** (see `WINDOWS_ACCEPTANCE_TEST_REPORT.md`).
+**Updated:** M9.2.1 (security/idempotency hardening and automated acceptance done; physical WAN and hardware acceptance still pending - M9-ACC-01/02/03). **M8a.1** printing software delivered; hardware still pending. **M7b Windows 11 runtime acceptance completed** (see `WINDOWS_ACCEPTANCE_TEST_REPORT.md`).
 **Purpose:** one visible list of decisions that block production activation.
 Development continues as scaffolding around every item; nothing here blocks code
 progress, tests, or deployment hardening.
@@ -21,6 +21,9 @@ progress, tests, or deployment hardening.
 | XP-03 | Physical second-device LAN access (tablet/phone) | Mobile client claim | Pilot site | Not tested - simulated with Host header |
 | XP-04 | Docker Desktop auto-start on Windows host reboot | POS availability after power loss | Ops / installer | Manual: "Start Docker Desktop on sign-in" + Windows auto-login |
 | XP-05 | ARM64 image build + test (Apple Silicon, RPi) | ARM64 server support | Dev team | Not tested - no multi-arch images published |
+| M9-ACC-01 | Physical WAN-isolation acceptance at a restaurant site (login, orders, cash and split cash, KOT/receipt print, KDS, inventory, reports, day close, online methods off, recovery) | M9 "definition of done" and any offline-operation sales claim | Pilot site | Pending - procedure in `M9_2_1_FIELD_ACCEPTANCE_REPORT.md`; automated parts passed |
+| M9-ACC-02 | Policy for browser site-data loss: keep the queue browser-only (with the staff warning now shipped) or add a second copy / print-before-sync rule | Operator SOP and the exact wording of the offline promise | Product owner | Pending - clearing site data provably destroys unsynced sales; product now warns |
+| M9-ACC-03 | Stripe test-mode end-to-end run with real test keys (intent create, timeout, confirm) | Pre-pilot payment sign-off | Dev team + restaurant | Pending - idempotency covered by unit tests only |
 
 Detailed GST evidence format and the full question set (including GST-05, -06,
 -07, -09) are in `GST_CA_DECISION_REGISTER.md`.

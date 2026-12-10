@@ -302,7 +302,7 @@ Staff must never wonder whether a sale is recorded. The UI answers that question
 
 | Risk | Severity | Mitigation |
 |------|----------|------------|
-| Browser storage cleared before sync | High | Warn, block clear, keep queue small, sync aggressively |
+| Browser storage cleared before sync | High | Staff warning in the queue panel (M9.2.1); sync aggressively; day-close reconciliation; proven destructive by `test-offline-queue-storage-loss.mjs`. No recovery is promised - the operator procedure is in `docs/0063-offline-capable-client.md`. Second-copy policy is open decision M9-ACC-02 |
 | Two terminals create duplicate real-world sales | Medium | Distinct keys, staff training, day-close reconciliation |
 | Stale menu shows removed item | Medium | Short staleness, server rejection with clear message |
 | Server disk full during offline period | High | Disk alerts, log rotation, backup pruning |
