@@ -66,6 +66,11 @@ A pre-existing flaky backend assertion was fixed while chasing the first red run
 `REFRESH_SECRET_KEY` that happened to start with `x` looked like the placeholder
 `SECRET_KEY=x`. It now compares whole lines.
 
+The same 6-pass / macOS-cancelled result was reproduced by the docs-only follow-up
+push (`49e5e64d0`), which changes no code - so the cancellation is the runner, not
+this milestone. Later documentation-only commits (M10 plan) do not change this
+result.
+
 Not executed, and therefore not claimed: physical WAN isolation, printer output,
 KDS, tablet, real Stripe test-mode keys, macOS/Linux clean-host installs.
 

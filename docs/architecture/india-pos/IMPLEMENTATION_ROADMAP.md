@@ -300,6 +300,12 @@ Split into four sub-milestones; see `M9_2_GAP_ANALYSIS.md` and `M9_2_IMPLEMENTAT
 
 ### M10 - Backup, restore, and offline updates
 
+**Plan:** `M10_BACKUP_DR.md` (implementation plan, drafted after M9.2.1; no code yet).
+**Today's state:** there is no backup job and `GET /system/capabilities` reports
+`local_backup: "available"` with nothing behind it; the first M10 task is to make
+that status honest, then build create/verify/retention/offsite, then prove it with
+a restore drill.
+
 | Field | Content |
 |-------|---------|
 | **Objective** | Protect data and allow patching without Internet |
