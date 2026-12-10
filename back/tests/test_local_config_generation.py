@@ -32,7 +32,11 @@ def test_main_writes_private_config_and_refuses_overwrite(tmp_path: Path) -> Non
 
     assert generate_local_config.main(["--template", str(template), "--output", str(output)]) == 0
     body = output.read_text(encoding="utf-8")
-    assert "SECRET_KEY=x" not in body
+    lines = body.splitlines()
+    # Compare whole lines: a generated REFRESH_SECRET_KEY can start with "x" and
+    # would otherwise look like the placeholder SECRET_KEY=x.
+    assert "SECRET_KEY=x" not in lines
+    assert "REFRESH_SECRET_KEY=y" not in lines
     assert "POSTGRES_PASSWORD=" in body
     if os.name != "nt":
         assert stat.S_IMODE(output.stat().st_mode) == 0o600
