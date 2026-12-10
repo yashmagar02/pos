@@ -5193,6 +5193,32 @@ def _attach_platform_readiness_to_tenant_dict(
     tenant_dict["tse_live_platform_ready"] = bool(tse_svc.live_mode_allowed())
 
 
+def _mask_tenant_secrets(tenant: models.Tenant, tenant_dict: dict) -> dict:
+    """Mask every tenant integration secret in a response payload.
+
+    Any endpoint that returns a dumped ``Tenant`` must go through this: the model
+    carries Stripe/Revolut/AEAT/TSE secrets and the staff clock-in QR token.
+    """
+    for name in (
+        "stripe_secret_key",
+        "revolut_merchant_secret",
+        "fiscal_aeat_api_secret",
+        "tse_api_secret",
+    ):
+        value = tenant_dict.get(name)
+        if value:
+            tenant_dict[name] = f"{value[:7]}...{value[-4:]}" if len(value) > 11 else "***"
+    if tenant_dict.get("smtp_password"):
+        tenant_dict["smtp_password"] = "********"
+    tenant_dict.pop("clock_qr_token_hash", None)
+    tenant_dict.pop("clock_qr_token_encrypted", None)
+    tenant_dict["clock_qr_active"] = bool(tenant.clock_qr_token_hash)
+    tenant_dict["clock_qr_downloadable"] = bool(
+        tenant.clock_qr_token_hash and (tenant.clock_qr_token_encrypted or "").strip()
+    )
+    return tenant_dict
+
+
 @app.get("/tenant/settings")
 @limiter.limit(
     f"{getattr(settings, 'rate_limit_admin_per_minute', 30)}/minute",
@@ -5227,31 +5253,7 @@ def get_tenant_settings(
     tenant_dict["logo_size_bytes"] = logo_size
     tenant_dict["logo_size_formatted"] = format_file_size(logo_size)
 
-    # Don't expose full secret key - only show last 4 characters for verification
-    if tenant_dict.get("stripe_secret_key"):
-        secret_key = tenant_dict["stripe_secret_key"]
-        tenant_dict["stripe_secret_key"] = (
-            f"{secret_key[:7]}...{secret_key[-4:]}" if len(secret_key) > 11 else "***"
-        )
-    if tenant_dict.get("revolut_merchant_secret"):
-        sk = tenant_dict["revolut_merchant_secret"]
-        tenant_dict["revolut_merchant_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    if tenant_dict.get("fiscal_aeat_api_secret"):
-        sk = tenant_dict["fiscal_aeat_api_secret"]
-        tenant_dict["fiscal_aeat_api_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    if tenant_dict.get("tse_api_secret"):
-        sk = tenant_dict["tse_api_secret"]
-        tenant_dict["tse_api_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-
-    # Don't expose SMTP password; indicate if configured
-    if tenant_dict.get("smtp_password"):
-        tenant_dict["smtp_password"] = "********"
+    _mask_tenant_secrets(tenant, tenant_dict)
 
     apply_tenant_currency_api_dict(tenant_dict)
     tenant_dict["ui_modules"] = resolve_tenant_ui_modules(tenant.ui_modules)
@@ -5261,13 +5263,6 @@ def get_tenant_settings(
     tenant_dict["staff_home_mode"] = tenant_staff_home_mode(tenant)
     tenant_dict["waiter_floor_recent_orders_limit"] = tenant_waiter_floor_recent_orders_limit(
         tenant
-    )
-
-    tenant_dict.pop("clock_qr_token_hash", None)
-    tenant_dict.pop("clock_qr_token_encrypted", None)
-    tenant_dict["clock_qr_active"] = bool(tenant.clock_qr_token_hash)
-    tenant_dict["clock_qr_downloadable"] = bool(
-        tenant.clock_qr_token_hash and (tenant.clock_qr_token_encrypted or "").strip()
     )
 
     _attach_platform_readiness_to_tenant_dict(tenant_dict, tenant)
@@ -6081,31 +6076,7 @@ def update_tenant_settings(
     tenant_dict["logo_size_bytes"] = logo_size
     tenant_dict["logo_size_formatted"] = format_file_size(logo_size)
 
-    # Don't expose full secret key - only show last 4 characters for verification
-    if tenant_dict.get("stripe_secret_key"):
-        secret_key = tenant_dict["stripe_secret_key"]
-        tenant_dict["stripe_secret_key"] = (
-            f"{secret_key[:7]}...{secret_key[-4:]}" if len(secret_key) > 11 else "***"
-        )
-    if tenant_dict.get("revolut_merchant_secret"):
-        sk = tenant_dict["revolut_merchant_secret"]
-        tenant_dict["revolut_merchant_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    if tenant_dict.get("fiscal_aeat_api_secret"):
-        sk = tenant_dict["fiscal_aeat_api_secret"]
-        tenant_dict["fiscal_aeat_api_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    if tenant_dict.get("tse_api_secret"):
-        sk = tenant_dict["tse_api_secret"]
-        tenant_dict["tse_api_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-
-    # Don't expose SMTP password; indicate if configured
-    if tenant_dict.get("smtp_password"):
-        tenant_dict["smtp_password"] = "********"
+    _mask_tenant_secrets(tenant, tenant_dict)
 
     apply_tenant_currency_api_dict(tenant_dict)
     tenant_dict["ui_modules"] = resolve_tenant_ui_modules(tenant.ui_modules)
@@ -6115,13 +6086,6 @@ def update_tenant_settings(
     tenant_dict["staff_home_mode"] = tenant_staff_home_mode(tenant)
     tenant_dict["waiter_floor_recent_orders_limit"] = tenant_waiter_floor_recent_orders_limit(
         tenant
-    )
-
-    tenant_dict.pop("clock_qr_token_hash", None)
-    tenant_dict.pop("clock_qr_token_encrypted", None)
-    tenant_dict["clock_qr_active"] = bool(tenant.clock_qr_token_hash)
-    tenant_dict["clock_qr_downloadable"] = bool(
-        tenant.clock_qr_token_hash and (tenant.clock_qr_token_encrypted or "").strip()
     )
 
     _attach_platform_readiness_to_tenant_dict(tenant_dict, tenant)
@@ -7039,20 +7003,7 @@ async def upload_tenant_logo(
     tenant_dict["logo_size_bytes"] = logo_size
     tenant_dict["logo_size_formatted"] = format_file_size(logo_size)
 
-    # Don't expose full secret key - only show last 4 characters for verification
-    if tenant_dict.get("stripe_secret_key"):
-        secret_key = tenant_dict["stripe_secret_key"]
-        tenant_dict["stripe_secret_key"] = (
-            f"{secret_key[:7]}...{secret_key[-4:]}" if len(secret_key) > 11 else "***"
-        )
-    if tenant_dict.get("revolut_merchant_secret"):
-        sk = tenant_dict["revolut_merchant_secret"]
-        tenant_dict["revolut_merchant_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    # Don't expose SMTP password; indicate if configured
-    if tenant_dict.get("smtp_password"):
-        tenant_dict["smtp_password"] = "********"
+    _mask_tenant_secrets(tenant, tenant_dict)
 
     return tenant_dict
 
@@ -7090,18 +7041,7 @@ def delete_tenant_logo(
     tenant_dict["logo_size_bytes"] = None
     tenant_dict["logo_size_formatted"] = format_file_size(None)
 
-    if tenant_dict.get("stripe_secret_key"):
-        secret_key = tenant_dict["stripe_secret_key"]
-        tenant_dict["stripe_secret_key"] = (
-            f"{secret_key[:7]}...{secret_key[-4:]}" if len(secret_key) > 11 else "***"
-        )
-    if tenant_dict.get("revolut_merchant_secret"):
-        sk = tenant_dict["revolut_merchant_secret"]
-        tenant_dict["revolut_merchant_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    if tenant_dict.get("smtp_password"):
-        tenant_dict["smtp_password"] = "********"
+    _mask_tenant_secrets(tenant, tenant_dict)
     return JSONResponse(content=tenant_dict)
 
 
@@ -7163,18 +7103,8 @@ async def upload_tenant_header_background(
 
     tenant_dict = tenant.model_dump(mode="json", exclude={"users"})
     tenant_dict["id"] = tenant.id
-    if tenant_dict.get("stripe_secret_key"):
-        secret_key = tenant_dict["stripe_secret_key"]
-        tenant_dict["stripe_secret_key"] = (
-            f"{secret_key[:7]}...{secret_key[-4:]}" if len(secret_key) > 11 else "***"
-        )
-    if tenant_dict.get("revolut_merchant_secret"):
-        sk = tenant_dict["revolut_merchant_secret"]
-        tenant_dict["revolut_merchant_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    if tenant_dict.get("smtp_password"):
-        tenant_dict["smtp_password"] = "********"
+
+    _mask_tenant_secrets(tenant, tenant_dict)
     return JSONResponse(content=tenant_dict)
 
 
@@ -7208,18 +7138,8 @@ def delete_tenant_header_background(
 
     tenant_dict = tenant.model_dump(mode="json", exclude={"users"})
     tenant_dict["id"] = tenant.id
-    if tenant_dict.get("stripe_secret_key"):
-        secret_key = tenant_dict["stripe_secret_key"]
-        tenant_dict["stripe_secret_key"] = (
-            f"{secret_key[:7]}...{secret_key[-4:]}" if len(secret_key) > 11 else "***"
-        )
-    if tenant_dict.get("revolut_merchant_secret"):
-        sk = tenant_dict["revolut_merchant_secret"]
-        tenant_dict["revolut_merchant_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    if tenant_dict.get("smtp_password"):
-        tenant_dict["smtp_password"] = "********"
+
+    _mask_tenant_secrets(tenant, tenant_dict)
     return JSONResponse(content=tenant_dict)
 
 
@@ -19626,6 +19546,18 @@ def _revolut_retrieve_order(secret: str, revolut_order_id: str) -> dict:
     return resp.json()
 
 
+def _split_attempt_ref(line_ids: list[int] | None) -> str:
+    """Short stable reference for the selected line set of a split attempt.
+
+    Two guests splitting the same amount need different Stripe idempotency keys;
+    a retry of one guest's attempt must keep its key.
+    """
+    if not line_ids:
+        return "all"
+    joined = ",".join(str(i) for i in sorted(line_ids))
+    return hashlib.sha256(joined.encode()).hexdigest()[:12]
+
+
 # ============ PAYMENTS (Public - for customer checkout) ============
 
 
@@ -19777,10 +19709,15 @@ def create_payment_intent(
             "api_key": stripe_secret_key,
             "metadata": metadata,
             "description": f"Order #{order.id} at {tenant.name} - {display_name}",
-            # Stripe dedupes retries of the same order/amount/method for 24h, so a
-            # double-clicked or retried request never creates a second intent.
+            # Stripe dedupes retries of the same attempt for 24h (double click, client
+            # retry, timeout) so it never creates a second intent. A *different*
+            # attempt on the same order needs a different key: the recorded leg count
+            # changes only when a payment is actually recorded, and the line-set hash
+            # separates two guests splitting the same amount concurrently.
             "idempotency_key": (
                 f"pi-{order.id}-{charge_cents}-{split_meta}"
+                f"-{len(order_pay_svc.list_active_payments(session, order.id))}"
+                f"-{_split_attempt_ref(line_ids)}"
                 f"-{'crypto' if is_crypto else 'card'}"
             ),
         }
