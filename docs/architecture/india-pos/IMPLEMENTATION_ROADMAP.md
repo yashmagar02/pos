@@ -272,20 +272,29 @@ M7 is split into two implementation steps plus a runtime acceptance gate:
 
 ### M9 - Offline resilience and synchronization hardening
 
+Split into four sub-milestones; see `M9_2_GAP_ANALYSIS.md` and `M9_2_IMPLEMENTATION_REPORT.md`.
+
+| Sub-milestone | Scope | State |
+|---------------|-------|-------|
+| M9.0 | Architecture corrections: single WAN detector, capability document contract, IndexedDB authority | Delivered |
+| M9.1 | WAN-independent core: three-state connectivity UX, server-side payment gate for card, crypto and Revolut | Delivered |
+| M9.2 | Browser queue reliability: payload-conflict detection, tenant stamping, cross-tab safety, stale claims, queue dashboard, en/hi/mr | Delivered |
+| M9.3 | Payment and external resilience: provider outage handling, queued email/backup, reconciliation report | Pending |
+
 | Field | Content |
 |-------|---------|
 | **Objective** | Make offline behavior explicit, testable, and safe |
-| **Business requirement** | FR-OFF-01 to FR-OFF-05, NFR-AVL-01 |
+| **Business requirement** | FR-OFF-01 to FR-OFF-06, NFR-AVL-01 |
 | **Modules affected** | Connectivity service, capability handling, offline queue, sync endpoint, UI banners, day close |
 | **Architecture** | Separate WAN and server reachability; capability document; queue with device id; visible queue health; server-authoritative time and price (ADR-0004) |
-| **Database impact** | None beyond device id usage |
-| **API impact** | Capability endpoint consumed; sync response detail |
+| **Database impact** | Additive nullable ledger columns `payload_fingerprint`, `device_id`, `client_created_at` (M9.2) |
+| **API impact** | Capability endpoint consumed; sync response detail; `409 idempotency_payload_conflict` |
 | **Frontend impact** | Banners, queue screen, disabled payment methods, failure reporting |
-| **Security impact** | Queue tamper resistance, token expiry handling |
+| **Security impact** | Queue tamper resistance, token expiry handling, tenant stamping |
 | **Dependencies** | M7 |
-| **Tests** | OF-01 to OF-12 from `OFFLINE_ARCHITECTURE.md` |
+| **Tests** | OF-01 to OF-16 from `OFFLINE_ARCHITECTURE.md`; automated: `test_wan_payment_gating.py`, `test_offline_cash_order.py`, `test-offline-queue.mjs` |
 | **Acceptance criteria** | WAN-blocked shift completes with no lost sale and no attempted provider call; queue syncs exactly once |
-| **Definition of done** | Merged; chaos test recorded; runbook updated |
+| **Definition of done** | Merged; chaos test recorded; runbook updated. **Not yet met:** physical WAN-isolation run and printer/tablet acceptance are outstanding |
 | **Complexity** | L |
 
 ### M10 - Backup, restore, and offline updates

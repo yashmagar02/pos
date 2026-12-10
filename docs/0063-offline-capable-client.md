@@ -15,8 +15,9 @@
 | **German TSE** | Auto-sign on **paid** offline-cash sync only; deferred-card orders sign on later mark-paid. |
 | **Target offline duration** | **Minutes to ~2 hours** of intermittent Wi‑Fi / backend blips during service - not “full day airplane mode”. |
 | **Read path** | Product + take-away table cache in **IndexedDB** (`pos_offline_v1`), mirrored to `localStorage` for fast first paint; refreshed while online. Shell assets: network-first **service worker** (`/sw-offline-cache.js`). |
-| **Write path** | Browser `localStorage` queue → authenticated `POST /orders/offline-cash` on reconnect. |
-| **Conflict rule** | Server wins on idempotency key: first accepted payload is canonical; retries with the **same key** return the existing order (no double sale). |
+| **Write path** | **IndexedDB** queue (`pos_offline_v1`, store `order_queue`) → authenticated `POST /orders/offline-cash` on reconnect. `localStorage` (`pos_offline_cash_queue_mirror_v1`) is a read-only compatibility mirror, merged into IndexedDB once at startup. |
+| **Conflict rule** | Server wins on idempotency key: first accepted payload is canonical; retries with the **same key** return the existing order (no double sale). Same key with a **different payload** is rejected with `409 idempotency_payload_conflict` (M9.2 payload fingerprint). |
+| **Queue reliability** | Per-item status (`pending` / `syncing` / `synced` / `failed` / `auth_required`), tenant stamp on every item, Web Locks + `BroadcastChannel` so two tabs never claim the same sale, stale `syncing` claims reclaimed after 120 s. Automatic retry only for `pending`; a permanent validation error needs an explicit operator retry. Details: `docs/architecture/india-pos/OFFLINE_ARCHITECTURE.md`. |
 
 ## Architecture (MVP + deferred card)
 
@@ -26,11 +27,12 @@ Staff device                    Backend (tenant-scoped)
 ConnectivityService ──ping──►   GET /health
 SW (shell) network-first        (no /api/ caching)
 Product/table cache (IndexedDB + LS mirror)
-Offline sale UI ──enqueue──►    localStorage queue
+Offline sale UI ──enqueue──►    IndexedDB order_queue (per item)
   payment_intent: cash|card
      │ online + auth
      └─ flush ───────────────►  POST /orders/offline-cash
                                    idempotency_key UNIQUE(tenant_id, key)
+                                   + payload_fingerprint (409 on mismatch)
                                    cash → paid order + OfflineOrderIdempotency
                                    card → unpaid order + ledger (needs_payment)
                                    → staff mark-paid / card online (no fiscal offline)
@@ -69,8 +71,9 @@ Offline sale UI ──enqueue──►    localStorage queue
 1. Generate `idempotency_key` **once** when the staff confirms the offline sale; never regenerate on retry.
 2. Successful HTTP 200/201 with that key → mark queue item synced; do not re-POST.
 3. Network error / 5xx → keep queued; retry with same body + key (including `payment_intent`).
-4. 4xx validation (unknown product, bad table, bad intent) → mark failed with server detail; do not infinite-retry.
-5. Do **not** invent a second client-side “local order id” as the business key - only the idempotency key + server `order_id` after sync.
+4. 4xx validation (unknown product, bad table, bad intent) → mark `failed` with server detail; do not infinite-retry. The operator retries explicitly, and the retry keeps the **same** key.
+5. Same key with a changed payload → `409 idempotency_payload_conflict`; the queue marks the item `failed` and shows the original order id. Never auto-accepted.
+6. Do **not** invent a second client-side “local order id” as the business key - only the idempotency key + server `order_id` after sync.
 
 ## Phases (beyond current ship)
 

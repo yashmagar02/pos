@@ -154,7 +154,7 @@ Legend for **State**: `exists` = verified in current code, `partial` = exists bu
 | FR-PAY-06 | Reconcile provider settlements against recorded payments daily | new | No reconciliation job | Settlement import and variance report |
 | FR-PAY-07 | Cash and card-terminal settlement work with WAN down | partial | Cash offline queue exists; terminal is manual | Server-local recording |
 | FR-PAY-08 | Never store card PAN, CVV, or UPI credentials | exists | No card data stored | Keep; document PCI scope |
-| FR-PAY-09 | Rate-limit and idempotency-protect payment creation and confirmation | exists | `limiter.limit`, idempotency for offline sync | Extend idempotency to provider calls |
+| FR-PAY-09 | Rate-limit and idempotency-protect payment creation and confirmation | partial | `limiter.limit`; deterministic Stripe idempotency key (M9.1.1); offline ledger fingerprint (M9.2) | Provider-wide idempotency and reconciliation report |
 
 ### 4.7 Printing and hardware
 
@@ -188,11 +188,12 @@ Legend for **State**: `exists` = verified in current code, `partial` = exists bu
 
 | ID | Requirement | State | Current evidence | Target |
 |----|-------------|-------|------------------|--------|
-| FR-OFF-01 | Billing, KOT, and settlement continue when the Internet link is down | partial | Browser queue for takeaway cash only | LAN-authoritative operation |
-| FR-OFF-02 | Queued offline sales sync exactly once after reconnect | exists | `OfflineOrderIdempotency` unique `(tenant_id, idempotency_key)` | Keep; extend to settlements |
-| FR-OFF-03 | Offline mode is visible to staff and blocks actions that cannot be honored | partial | Connectivity service exists | Explicit offline banner and capability matrix |
+| FR-OFF-01 | Billing, KOT, and settlement continue when the Internet link is down | partial | Server-side WAN gate + capability document (M9.1); online payment blocked, not attempted, when the WAN is down | LAN-authoritative operation with no WAN dependency in core billing |
+| FR-OFF-02 | Queued offline sales sync exactly once after reconnect | exists | `OfflineOrderIdempotency` unique `(tenant_id, idempotency_key)` plus payload fingerprint (M9.2); same key with different contents is a `409` | Keep; extend to settlements |
+| FR-OFF-03 | Offline mode is visible to staff and blocks actions that cannot be honored | partial | Three-state connectivity (M9.1) and queue dashboard with counts, oldest age, last sync, per-item status and retry (M9.2) | Capability-driven payment button states on every payment screen |
 | FR-OFF-04 | Server restart does not lose committed sales | exists | PostgreSQL with WAL | Add documented backup/restore proof |
-| FR-OFF-05 | Clock drift and timezone changes do not corrupt invoice numbering or reports | new | No guard | Monotonic sequence and server clock checks |
+| FR-OFF-05 | Clock drift and timezone changes do not corrupt invoice numbering or reports | new | Device time stored as advisory metadata only (M9.2); server time is authoritative | Monotonic sequence and server clock checks |
+| FR-OFF-06 | A queued sale is never silently lost or reported as recorded when the browser could not store it | exists | IndexedDB write errors surface a banner; queue survives reload (M9.2) | Keep; add an operator data-loss acknowledgement |
 
 ### 4.11 Onboarding, bootstrap, and operations
 
