@@ -339,6 +339,7 @@ class TestPublicSatisfechoDelivery(PgClientTestCase):
         )
         self.assertEqual(r.status_code, 404, r.text)
 
+    @patch("app.wan_probe.wan_reachable", new=lambda: True)
     @patch("stripe.PaymentIntent.create")
     def test_create_payment_intent_with_public_token(self, mock_create) -> None:
         body, status = self._create_public()

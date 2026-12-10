@@ -42,6 +42,7 @@ from sqlalchemy.exc import (
 from sqlmodel import Session, select
 
 from . import models, security
+from . import wan_probe
 from . import otp_recovery
 from .db import (
     check_db_connection,
@@ -1168,24 +1169,9 @@ def get_system_capabilities(
     if cached and (now - cached["timestamp"] < cache_ttl):
         return cached["data"]
 
-    # Probe WAN reachability (bounded timeout) - use allowlisted HTTPS endpoints
-    wan_status = "unreachable"
+    # Probe WAN reachability via the shared allowlisted detector (bounded timeout).
     wan_last_checked = now
-    try:
-        import urllib.request
-        # Probe allowlisted HTTPS endpoints with short timeout
-        # Google DNS over HTTPS is a reliable, non-tracking endpoint
-        for probe_url in ("https://dns.google/resolve?name=example.com&type=A", "https://cloudflare-dns.com/dns-query?name=example.com&type=A"):
-            try:
-                req = urllib.request.Request(probe_url, headers={"Accept": "application/dns-json"})
-                with urllib.request.urlopen(req, timeout=3) as resp:
-                    if resp.status == 200:
-                        wan_status = "reachable"
-                        break
-            except Exception:
-                continue
-    except Exception:
-        wan_status = "unreachable"
+    wan_status = "reachable" if wan_probe.wan_reachable() else "unreachable"
 
     # Check provider configurations (use getattr for optional settings)
     providers = {}
@@ -19727,9 +19713,6 @@ def create_payment_intent(
             detail="Crypto payments are not enabled for this restaurant",
         )
 
-    # Import settings at function scope (needed for stripe_currency fallback in both crypto and non-crypto paths)
-    from app.settings import settings
-
     # Use tenant-specific Stripe keys, fallback to global config
     stripe_secret_key = tenant.stripe_secret_key or settings.stripe_secret_key
     if not stripe_secret_key:
@@ -19750,6 +19733,14 @@ def create_payment_intent(
             _get_stripe_currency_code(currency_symbol) or settings.stripe_currency
         ).lower()
 
+    # WAN gate: every server-side Stripe call needs the Internet. This covers both
+    # card and crypto — Stripe.js only confirms client-side, the intent is created here.
+    if not wan_probe.wan_reachable():
+        raise HTTPException(
+            status_code=503,
+            detail="Online payments unavailable: Internet connection is down. Please use cash, card at table, or call a waiter.",
+        )
+
     try:
         # Use tenant-specific Stripe key
         metadata = {
@@ -19769,37 +19760,18 @@ def create_payment_intent(
         else:
             metadata["order_channel"] = models.OrderChannel.satisfecho_delivery.value
 
-        # Check WAN connectivity before attempting external Stripe call
-        # Only applies to online payments (not crypto which is handled differently)
-        if not is_crypto:
-            # Quick WAN probe with short timeout
-            wan_reachable = False
-            try:
-                import urllib.request
-                for probe_url in ("https://dns.google/resolve?name=example.com&type=A", "https://cloudflare-dns.com/dns-query?name=example.com&type=A"):
-                    try:
-                        req = urllib.request.Request(probe_url, headers={"Accept": "application/dns-json"})
-                        with urllib.request.urlopen(req, timeout=3) as resp:
-                            if resp.status == 200:
-                                wan_reachable = True
-                                break
-                    except Exception:
-                        continue
-            except Exception:
-                pass
-            
-            if not wan_reachable:
-                raise HTTPException(
-                    status_code=503,
-                    detail="Online payments unavailable: Internet connection is down. Please use cash, card at table, or call a waiter."
-                )
-
         create_kwargs: dict[str, Any] = {
             "amount": charge_cents,
             "currency": stripe_currency,
             "api_key": stripe_secret_key,
             "metadata": metadata,
             "description": f"Order #{order.id} at {tenant.name} - {display_name}",
+            # Stripe dedupes retries of the same order/amount/method for 24h, so a
+            # double-clicked or retried request never creates a second intent.
+            "idempotency_key": (
+                f"pi-{order.id}-{charge_cents}-{split_meta}"
+                f"-{'crypto' if is_crypto else 'card'}"
+            ),
         }
         if is_crypto:
             create_kwargs["payment_method_types"] = ["crypto"]
@@ -20084,26 +20056,11 @@ def create_revolut_order(
             )
             cancel_url = f"{base}/delivery/{order.tenant_id}"
 
-    # Check WAN connectivity before attempting external Revolut call
-    wan_reachable = False
-    try:
-        import urllib.request
-        for probe_url in ("https://dns.google/resolve?name=example.com&type=A", "https://cloudflare-dns.com/dns-query?name=example.com&type=A"):
-            try:
-                req = urllib.request.Request(probe_url, headers={"Accept": "application/dns-json"})
-                with urllib.request.urlopen(req, timeout=3) as resp:
-                    if resp.status == 200:
-                        wan_reachable = True
-                        break
-            except Exception:
-                continue
-    except Exception:
-        pass
-    
-    if not wan_reachable:
+    # WAN gate: creating a Revolut order is an external API call.
+    if not wan_probe.wan_reachable():
         raise HTTPException(
             status_code=503,
-            detail="Online payments unavailable: Internet connection is down. Please use cash, card at table, or call a waiter."
+            detail="Online payments unavailable: Internet connection is down. Please use cash, card at table, or call a waiter.",
         )
 
     try:
