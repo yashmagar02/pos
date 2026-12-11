@@ -1,12 +1,9 @@
 #!/usr/bin/env bash
 # M10.1.1 - verify a POS backup archive.
 #
-# Normal mode (no key needed):
-#   - archive and sidecar exist, sidecar is valid JSON
-#   - sidecar describes this archive (payload.file matches the filename)
-#   - the .sha256 sidecar matches the encrypted archive
-#   - sidecar.payload.sha256 matches the encrypted archive
-#   - the encrypted config artifact matches its own .sha256 and sidecar field
+# Normal mode (no key needed): the canonical complete-set rule in
+# scripts/backup-set.py - payload + payload checksum + encrypted config +
+# config checksum + manifest, all present in the same directory and consistent.
 #
 # --full adds (needs the private key):
 #   - decrypt payload, match sidecar.payload.plain_sha256
@@ -28,9 +25,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 MANIFEST_TOOL="$SCRIPT_DIR/backup-manifest.py"
+SET_TOOL="$SCRIPT_DIR/backup-set.py"
 
 BACKUP_ROOT="${BACKUP_ROOT:-$REPO_ROOT/backups}"
-AGE_IDENTITY_FILE="${BACKUP_AGE_IDENTITY_FILE:-$BACKUP_ROOT/age-identity.txt}"
+AGE_IDENTITY_FILE="${BACKUP_AGE_IDENTITY_FILE:-$HOME/.pos-backup/age-identity.txt}"
 POSTGRES_CONTAINER="${POSTGRES_CONTAINER:-pos-postgres}"
 FULL=false
 ROOT="$BACKUP_ROOT"
@@ -50,6 +48,7 @@ done
 
 PYTHON_BIN="$(command -v python3 || command -v python || true)"
 [[ -n "$PYTHON_BIN" ]] || fail "python3/python is required"
+[[ -f "$SET_TOOL" ]] || fail "missing complete-set verifier: $SET_TOOL"
 [[ -d "$ROOT" ]] || fail "backup root not found: $ROOT"
 
 resolve_archive() {
@@ -78,39 +77,11 @@ SIDECAR="$ARCHIVE_DIR/$BASE.manifest.json"
 CONFIG_ENC="$ARCHIVE_DIR/$BASE.config.enc"
 
 echo "=== verify $(basename "$ARCHIVE") ==="
-[[ -s "$ARCHIVE" ]] || fail "archive is missing or empty: $ARCHIVE"
 
-# 1. Sidecar present and structurally valid
-[[ -f "$SIDECAR" ]] || fail "sidecar missing: $SIDECAR"
-"$PYTHON_BIN" "$MANIFEST_TOOL" validate --kind sidecar "$SIDECAR" \
-    || fail "sidecar is not a valid sidecar manifest: $SIDECAR"
-echo "OK  sidecar"
+# Complete-set rule: the same definition the API status and pruning use.
+"$PYTHON_BIN" "$SET_TOOL" verify "$ARCHIVE" || fail "complete backup set verification failed"
 
-PAYLOAD_FILE="$("$PYTHON_BIN" "$MANIFEST_TOOL" field --file "$SIDECAR" --field payload.file)"
-PAYLOAD_SHA="$("$PYTHON_BIN" "$MANIFEST_TOOL" field --file "$SIDECAR" --field payload.sha256)"
-[[ "$PAYLOAD_FILE" == "$(basename "$ARCHIVE")" ]] \
-    || fail "sidecar describes '$PAYLOAD_FILE', not '$(basename "$ARCHIVE")'"
-echo "OK  sidecar describes this archive"
-
-# 2. Checksum of the encrypted payload: .sha256 file and sidecar must agree
 sha256_of() { sha256sum "$1" | awk '{print $1}'; }
-[[ -f "$ARCHIVE.sha256" ]] || fail "checksum file missing: $ARCHIVE.sha256"
-SUM_FILE="$(awk '{print $1; exit}' "$ARCHIVE.sha256")"
-ACTUAL="$(sha256_of "$ARCHIVE")"
-[[ "$SUM_FILE" == "$ACTUAL" ]] || fail "checksum mismatch: .sha256=$SUM_FILE actual=$ACTUAL"
-[[ "$PAYLOAD_SHA" == "$ACTUAL" ]] || fail "checksum mismatch: sidecar=$PAYLOAD_SHA actual=$ACTUAL"
-echo "OK  payload sha256 $ACTUAL"
-
-# 3. Encrypted runtime config artifact
-[[ -f "$CONFIG_ENC" ]] || fail "encrypted config missing: $CONFIG_ENC"
-CONFIG_SHA="$("$PYTHON_BIN" "$MANIFEST_TOOL" field --file "$SIDECAR" --field config.sha256)"
-CONFIG_ACTUAL="$(sha256_of "$CONFIG_ENC")"
-[[ "$CONFIG_SHA" == "$CONFIG_ACTUAL" ]] || fail "config checksum mismatch: sidecar=$CONFIG_SHA actual=$CONFIG_ACTUAL"
-if [[ -f "$CONFIG_ENC.sha256" ]]; then
-    [[ "$(awk '{print $1; exit}' "$CONFIG_ENC.sha256")" == "$CONFIG_ACTUAL" ]] \
-        || fail "config .sha256 does not match the config artifact"
-fi
-echo "OK  config artifact sha256"
 
 # 4. Full integrity check (still not a restore)
 if [[ "$FULL" == true ]]; then

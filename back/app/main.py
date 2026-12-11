@@ -1147,62 +1147,27 @@ def health_db(session: Session = Depends(get_session)) -> dict:
         raise HTTPException(status_code=503, detail=f"Database error: {e}")
 
 
-def _classify_backup_archive(archive, mtime: float) -> str:
-    """Return available/stale/failed for one archive, hashing incrementally."""
-    import hashlib
-    import json
-    import time
-    from datetime import datetime, timezone
-
-    sidecar = archive.with_name(archive.name[: -len(".tar.enc")] + ".manifest.json")
-    try:
-        manifest = json.loads(sidecar.read_text(encoding="utf-8"))
-        expected = manifest["payload"]["sha256"]
-        created_at = manifest.get("created_at")
-    except (OSError, ValueError, KeyError, TypeError):
-        return "failed"
-    if not isinstance(expected, str) or len(expected) != 64:
-        return "failed"
-
-    digest = hashlib.sha256()
-    try:
-        with archive.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-    except OSError:
-        return "failed"
-    if digest.hexdigest() != expected:
-        return "failed"
-
-    age_seconds = None
-    if isinstance(created_at, str):
-        try:
-            stamp = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-            if stamp.tzinfo is None:
-                stamp = stamp.replace(tzinfo=timezone.utc)
-            age_seconds = time.time() - stamp.timestamp()
-        except ValueError:
-            age_seconds = None
-    if age_seconds is None:
-        age_seconds = time.time() - mtime
-    return "stale" if age_seconds > 48 * 3600 else "available"
-
-
 def _local_backup_status(root: str | None = None) -> str:
     """
     Report the real state of the backup directory visible to this container.
 
     - "unconfigured": no daily directory, or no archives
-    - "failed":       latest archive missing sidecar/checksum or mismatching it
-    - "stale":        latest verified archive is older than 48 hours
-    - "available":    latest archive is verified and recent
+    - "failed":       latest archive is not a complete verified backup set
+    - "stale":        latest verified set is older than 48 hours
+    - "available":    latest complete verified set is recent
 
-    The archive is hashed in 1 MiB chunks (never read whole into memory) and the
-    result is memoised per (archive, sidecar) size+mtime, so repeated capability
-    calls do not rehash a multi-gigabyte file.
+    The complete-set rule (payload, payload checksum, encrypted config, config
+    checksum, manifest) lives in app.backup_set and is shared with pruning and
+    backup-verify.sh. Files are hashed in 1 MiB chunks and the result is
+    memoised per size+mtime of all five artifacts, so repeated capability calls
+    do not rehash a multi-gigabyte archive.
     """
     import os
+    import time
+    from datetime import datetime, timezone
     from pathlib import Path
+
+    from app.backup_set import file_signature, verify_set
 
     backup_root = Path(root) if root is not None else Path(os.getenv("BACKUP_ROOT", "/backups"))
     daily_dir = backup_root / "daily"
@@ -1222,16 +1187,7 @@ def _local_backup_status(root: str | None = None) -> str:
 
     latest = archives[0]
     try:
-        stat = latest.stat()
-        sidecar = latest.with_name(latest.name[: -len(".tar.enc")] + ".manifest.json")
-        sidecar_stat = sidecar.stat()
-        cache_key = (
-            str(latest),
-            stat.st_size,
-            stat.st_mtime_ns,
-            sidecar_stat.st_size,
-            sidecar_stat.st_mtime_ns,
-        )
+        cache_key = (str(latest), file_signature(latest))
     except OSError:
         return "failed"
 
@@ -1239,7 +1195,23 @@ def _local_backup_status(root: str | None = None) -> str:
     if cached and cached[0] == cache_key:
         return cached[1]
 
-    status = _classify_backup_archive(latest, stat.st_mtime)
+    result = verify_set(latest)
+    if not result.complete:
+        status = "failed"
+    else:
+        age_seconds = None
+        if result.created_at:
+            try:
+                stamp = datetime.fromisoformat(result.created_at.replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                age_seconds = time.time() - stamp.timestamp()
+            except ValueError:
+                age_seconds = None
+        if age_seconds is None:
+            age_seconds = time.time() - latest.stat().st_mtime
+        status = "stale" if age_seconds > 48 * 3600 else "available"
+
     _local_backup_status._cache = (cache_key, status)
     return status
 

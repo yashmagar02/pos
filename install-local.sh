@@ -132,8 +132,16 @@ chown "$DOCKER_UID:$DOCKER_GID" config.env
 mkdir -p back/uploads
 chown -R "$DOCKER_UID:$DOCKER_GID" back/uploads
 # Host backup directory, mounted read-only into the API container as /backups.
-mkdir -p backups
-chmod 700 backups
+# Policy (M10.1.2, scripts/backup-permissions.sh): operator-owned, group = the
+# backend GID, dirs 2750, artifacts 0640. The API can read and never write.
+source scripts/backup-permissions.sh
+mkdir -p backups/daily
+BACKUP_GROUP_GID="$DOCKER_GID"
+if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+    chown "$SUDO_USER:$DOCKER_GID" backups backups/daily
+fi
+backup_apply_dir_policy backups backups/daily \
+    || fail "could not apply backup directory permissions"
 
 # Refuse placeholder secrets: PRODUCTION=true means the app would not boot anyway.
 if grep -q '^SECRET_KEY=CHANGE_THIS' config.env || grep -q '^POSTGRES_PASSWORD=CHANGE_THIS' config.env; then

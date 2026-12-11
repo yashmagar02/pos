@@ -15,16 +15,21 @@
 # Stages: A preflight/verify, B database, C uploads, D config, E reconciliation,
 #         G app startup + read-only access, F financial day comparison (needs G).
 #
+# Source version: the backend is built from a detached worktree at the commit
+# recorded in the archive manifest, never from the current checkout.
+#
 # Usage:
 #   ./scripts/backup-restore-drill.sh [--root DIR] [--archive NAME|latest]
 #
 # Env:
 #   BACKUP_ROOT             backup root (default <repo>/backups)
 #   DRILL_POSTGRES_IMAGE    default postgres:18-alpine3.23
-#   DRILL_BACK_IMAGE        default pos-back:latest
+#   DRILL_BACK_IMAGE        optional prebuilt image; default builds from the
+#                           recorded commit (dependencies must match it if set)
 #   DRILL_LOGIN_EMAIL       owner account for the authenticated read/report check
 #   DRILL_LOGIN_PASSWORD    its password (never printed)
-#   BACKUP_AGE_IDENTITY_FILE / GNUPGHOME   operator key, as in backup-verify.sh
+#   BACKUP_AGE_IDENTITY_FILE / GNUPGHOME   operator key (default
+#                           ~/.pos-backup/age-identity.txt), as in backup-verify.sh
 #
 # Exit: 0 only when every required stage passed. A dirty data condition (e.g. no
 # uploaded file is referenced by a row) is reported as a limitation, not a pass.
@@ -36,11 +41,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 COUNTS_SQL="$SCRIPT_DIR/backup-manifest-counts.sql"
 VERIFY="$SCRIPT_DIR/backup-verify.sh"
+WORKTREE_TOOL="$SCRIPT_DIR/git-worktree-at-commit.sh"
 
 BACKUP_ROOT="${BACKUP_ROOT:-$REPO_ROOT/backups}"
 ARCHIVE_ARG="latest"
 PG_IMAGE="${DRILL_POSTGRES_IMAGE:-postgres:18-alpine3.23}"
-BACK_IMAGE="${DRILL_BACK_IMAGE:-pos-back:latest}"
+BACK_IMAGE="${DRILL_BACK_IMAGE:-}"
 LOGIN_EMAIL="${DRILL_LOGIN_EMAIL:-}"
 LOGIN_PASSWORD="${DRILL_LOGIN_PASSWORD:-}"
 
@@ -67,6 +73,7 @@ done
 [[ -n "$PYTHON_BIN" ]] || fail "python3/python is required"
 [[ -f "$COUNTS_SQL" ]] || fail "missing counts SQL: $COUNTS_SQL"
 [[ -x "$VERIFY" ]] || fail "missing backup-verify.sh: $VERIFY"
+[[ -x "$WORKTREE_TOOL" ]] || fail "missing worktree helper: $WORKTREE_TOOL"
 docker info >/dev/null 2>&1 || fail "docker is not available"
 
 # ---------------------------------------------------------------------------
@@ -76,11 +83,15 @@ host_path() {  # path Docker can bind on this host
     if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s\n' "$1"; fi
 }
 now_ms() { "$PYTHON_BIN" -c 'import time; print(int(time.time() * 1000))'; }
-MS_PREFLIGHT=0; MS_DECRYPT=0; MS_DB=0; MS_UPLOADS=0; MS_CONFIG=0; MS_STARTUP=0; MS_TOTAL=0
+MS_PREFLIGHT=0; MS_BUILD=0; MS_PROVISION=0; MS_DECRYPT=0; MS_DB=0
+MS_UPLOADS=0; MS_CONFIG=0; MS_STARTUP=0; MS_TOTAL=0
 DRILL_T0="$(now_ms)"
 
 WORK="$(mktemp -d -t pos-restore-drill-XXXXXX)"
 chmod 700 "$WORK"
+SOURCE_DIR=""
+SOURCE_COMMIT=""
+BACK_IMAGE_ID=""
 
 DRILL_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 NET="pos-drill-net-$DRILL_ID"
@@ -99,11 +110,16 @@ cleanup() {
         docker logs --tail 60 "$BACK_NAME" 2>&1 | sed 's/\(password\|token\|secret\)[^ ]*/\1***/Ig' || true
         docker logs --tail 30 "$PG_NAME" 2>&1 || true
     fi
-    # Scratch resources first, then plaintext.
+    # Scratch resources first, then plaintext and the detached worktree.
     docker rm -f "$BACK_NAME" >/dev/null 2>&1
     docker rm -f "$PG_NAME" >/dev/null 2>&1
     docker volume rm -f "$PG_VOLUME" >/dev/null 2>&1
     docker network rm "$NET" >/dev/null 2>&1
+    if [[ -n "$SOURCE_DIR" && -d "$SOURCE_DIR" ]]; then
+        git -C "$REPO_ROOT" worktree remove --force "$SOURCE_DIR" >/dev/null 2>&1 \
+            || rm -rf "$SOURCE_DIR"
+        git -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
+    fi
     rm -rf "$WORK"
     exit $rc
 }
@@ -177,10 +193,10 @@ step "A2. full verification (decrypts; needs the operator key)"
 [[ "${PIPESTATUS[0]}" -eq 0 ]] || fail "full verification failed - the drill does not bypass encryption"
 
 # Key custody: never accept key material inside the repository.
+AGE_IDENTITY="${BACKUP_AGE_IDENTITY_FILE:-$HOME/.pos-backup/age-identity.txt}"
 case "$ENCRYPTION" in
     age)
-        [[ -s "${BACKUP_AGE_IDENTITY_FILE:-$BACKUP_ROOT/age-identity.txt}" ]] \
-            || fail "age identity missing: ${BACKUP_AGE_IDENTITY_FILE:-$BACKUP_ROOT/age-identity.txt}"
+        [[ -s "$AGE_IDENTITY" ]] || fail "age identity missing: $AGE_IDENTITY"
         ;;
     gpg) ;;
     *) fail "unknown encryption in sidecar: $ENCRYPTION" ;;
@@ -189,20 +205,44 @@ if [[ -n "${GNUPGHOME:-}" && "$(cd "$GNUPGHOME" && pwd)" == "$REPO_ROOT"* ]]; th
     fail "GNUPGHOME is inside the repository - move the operator key outside it"
 fi
 [[ ! -e "$REPO_ROOT/age-identity.txt" ]] || fail "private age key found inside the repository"
+[[ ! -e "$BACKUP_ROOT/age-identity.txt" ]] || fail "private age key found inside the backup root"
 
 # Linux permission evidence. Windows/NTFS results are not Linux evidence.
 if [[ "$(uname -s)" == Linux ]]; then
     mode_of() { stat -c '%a' "$1"; }
-    [[ "$(mode_of "$BACKUP_ROOT")" == "700" ]] || fail "backup root is not 0700: $BACKUP_ROOT"
-    for f in "$ARCHIVE" "$SIDECAR" "$CONFIG_ENC" "$ARCHIVE.sha256"; do
+    [[ "$(mode_of "$BACKUP_ROOT")" == "2750" ]] \
+        || fail "backup root is not 2750 (group-readable setgid): $BACKUP_ROOT"
+    for f in "$ARCHIVE" "$SIDECAR" "$CONFIG_ENC" "$ARCHIVE.sha256" "$CONFIG_ENC.sha256"; do
         [[ -e "$f" ]] || continue
-        [[ "$(mode_of "$f")" == "600" ]] || fail "backup file is not 0600: $f"
+        [[ "$(mode_of "$f")" == "640" ]] || fail "backup file is not 0640: $f"
     done
-    log "Linux filesystem permissions: backup root 0700, archives/sidecars/config 0600"
+    log "Linux filesystem permissions: backup root 2750, artifacts 0640 (backend group read-only)"
 else
     log "NOT Linux ($(uname -s)): file-mode acceptance is not demonstrated by this run"
 fi
 MS_PREFLIGHT=$(( $(now_ms) - A_T0 ))
+
+# ---------------------------------------------------------------------------
+# A3. backend source at the exact commit recorded in the archive
+# ---------------------------------------------------------------------------
+step "A3. recorded source commit + backend image"
+BUILD_T0="$(now_ms)"
+SOURCE_DIR="$WORK/source"
+SOURCE_COMMIT="$("$WORKTREE_TOOL" "$REPO_ROOT" "$COMMIT" "$SOURCE_DIR")" \
+    || fail "recorded commit is not available; a drill cannot substitute current source"
+log "archive commit:   $COMMIT"
+log "worktree commit:  $SOURCE_COMMIT (detached, $SOURCE_DIR)"
+if [[ -n "$BACK_IMAGE" ]]; then
+    log "DRILL_BACK_IMAGE=$BACK_IMAGE (operator-selected; dependencies must match $SOURCE_COMMIT)"
+else
+    BACK_IMAGE="pos-drill-back:${SOURCE_COMMIT:0:12}"
+    docker build -t "$BACK_IMAGE" "$SOURCE_DIR/back" > "$WORK/docker-build.log" 2>&1 \
+        || { tail -30 "$WORK/docker-build.log"; fail "could not build the backend from $SOURCE_COMMIT"; }
+fi
+BACK_IMAGE_ID="$(docker image inspect -f '{{.Id}}' "$BACK_IMAGE")" \
+    || fail "could not record image identity for $BACK_IMAGE"
+log "backend image:    $BACK_IMAGE ($BACK_IMAGE_ID)"
+MS_BUILD=$(( $(now_ms) - BUILD_T0 ))
 
 # ---------------------------------------------------------------------------
 # B. isolated PostgreSQL 18 + database restore
@@ -225,13 +265,15 @@ done
     || fail "scratch PostgreSQL did not become healthy"
 log "scratch PostgreSQL healthy: $(docker exec "$PG_NAME" psql -U pos -d pos -tA -c 'show server_version')"
 log "postgres container: $PG_NAME on network $NET (no host port), volume $PG_VOLUME"
+MS_PROVISION=$(( $(now_ms) - B_T0 ))
+log "scratch provisioning (network, volume, PostgreSQL startup): $(printf '%d.%03d s' $((MS_PROVISION / 1000)) $((MS_PROVISION % 1000)))"
 
 # Decrypt the payload to a 0700 dir. This is the only plaintext copy.
 step "B1. decrypt payload"
 D_T0="$(now_ms)"
 case "$ENCRYPTION" in
     age)
-        age --decrypt --identity "${BACKUP_AGE_IDENTITY_FILE:-$BACKUP_ROOT/age-identity.txt}" \
+        age --decrypt --identity "$AGE_IDENTITY" \
             --output "$WORK/payload.tar" "$ARCHIVE" || fail "age decryption failed"
         ;;
     gpg)
@@ -339,7 +381,7 @@ step "D. runtime configuration"
 CONFIG_T0="$(now_ms)"
 case "$ENCRYPTION" in
     age)
-        age --decrypt --identity "${BACKUP_AGE_IDENTITY_FILE:-$BACKUP_ROOT/age-identity.txt}" \
+        age --decrypt --identity "$AGE_IDENTITY" \
             --output "$WORK/config.tar" "$CONFIG_ENC" || fail "config decryption failed"
         ;;
     gpg)
@@ -474,13 +516,15 @@ done < "$WORK/sequences.txt"
 step "G. application startup"
 G_T0="$(now_ms)"
 APP_PORT="$("$PYTHON_BIN" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+# The image was built from SOURCE_DIR/back, so /app is the recorded code. No
+# source bind mount: a read-only /app cannot accept the nested config mountpoint,
+# and production runs the image without a source mount too.
 MSYS_NO_PATHCONV=1 docker run -d --name "$BACK_NAME" --network "$NET" \
     -p "127.0.0.1:$APP_PORT:8020" \
-    -v "$(host_path "$REPO_ROOT/back"):/app:ro" \
     -v "$(host_path "$UPLOADS"):/app/uploads" \
     -v "$(host_path "$WORK/config.env"):/app/config.env:ro" \
     "$BACK_IMAGE" >/dev/null
-log "backend: $BACK_NAME, image $BACK_IMAGE, code $(git -C "$REPO_ROOT" rev-parse --short HEAD), db $PG_NAME"
+log "backend: $BACK_NAME, image $BACK_IMAGE ($BACK_IMAGE_ID), source commit $SOURCE_COMMIT (code baked in image), db $PG_NAME"
 
 HEALTH_CODE=""
 for _ in $(seq 1 180); do
@@ -596,6 +640,11 @@ ARCHIVE_SHA_END="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
 [[ "$ARCHIVE_SHA_END" == "$ARCHIVE_SHA_START" ]] || fail "source archive changed during the drill"
 MS_TOTAL=$(( $(now_ms) - DRILL_T0 ))
 
+CATEGORIES=$(( MS_PREFLIGHT + MS_BUILD + MS_PROVISION + MS_DECRYPT + MS_DB \
+    + MS_UPLOADS + MS_CONFIG + MS_STARTUP ))
+[[ "$CATEGORIES" -le "$MS_TOTAL" ]] || fail "timing categories exceed total elapsed time"
+MS_OTHER=$(( MS_TOTAL - CATEGORIES ))
+
 ms() { printf '%d.%03d s' $(( $1 / 1000 )) $(( $1 % 1000 )); }
 log ""
 log "=== drill evidence ==="
@@ -603,10 +652,13 @@ log "archive:            $(basename "$ARCHIVE")"
 log "archive size:       $ARCHIVE_BYTES bytes"
 log "archive sha256:     $ARCHIVE_SHA_START (unchanged after drill)"
 log "created_at/commit:  $CREATED_AT / $COMMIT"
+log "source commit:      $SOURCE_COMMIT (detached worktree; not the current checkout)"
+log "backend image:      $BACK_IMAGE ($BACK_IMAGE_ID)"
 log "schema_version:     $SCHEMA_VERSION (unchanged after startup)"
 log "uploads:            $RESTORED_FILES files / $RESTORED_UPLOAD_BYTES bytes; referenced-present=$REF_OK referenced-missing=$REF_MISSING"
 log "financial:          $FIN_RESULT"
-log "timings:            preflight $(ms $MS_PREFLIGHT) | decrypt $(ms $MS_DECRYPT) | db-restore $(ms $MS_DB) | uploads $(ms $MS_UPLOADS) | config $(ms $MS_CONFIG) | startup $(ms $MS_STARTUP) | total $(ms $MS_TOTAL)"
-log "RTO reference:      <= 2 h same host, <= 4 h clean host (M10_BACKUP_DR.md §3) - measured, not promised"
+log "timings:            preflight $(ms $MS_PREFLIGHT) | source-build $(ms $MS_BUILD) | provisioning $(ms $MS_PROVISION) | decrypt $(ms $MS_DECRYPT) | db-restore $(ms $MS_DB) | uploads $(ms $MS_UPLOADS) | config $(ms $MS_CONFIG) | startup $(ms $MS_STARTUP) | other $(ms $MS_OTHER) | total $(ms $MS_TOTAL)"
+log "reconciliation:     categories $(ms $CATEGORIES) + other $(ms $MS_OTHER) = total $(ms $MS_TOTAL)"
+log "RTO observation:    <= 2 h same host, <= 4 h clean host (M10_BACKUP_DR.md §3) - observed, not a guarantee"
 log ""
 log "DRILL PASSED (with the limitations printed above)"

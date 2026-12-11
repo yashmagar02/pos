@@ -7,9 +7,10 @@
 # Cobalto and their users (including demo account ralf@roeber.de). Run it only if you
 # intentionally want a single-tenant (Cobalto-only) server.
 #
-# Before any deploy steps, a full DB backup is taken (pg_dump) to BACKUP_DIR (default
-# ./backups). Only the last BACKUP_RETAIN backups are kept (default 10). Set these
-# env vars on the server to override.
+# Before any deploy steps, scripts/deploy-backup.sh creates one canonical
+# encrypted backup set under BACKUP_ROOT (default ./backups) and verifies that
+# exact archive. Creation or verification failure aborts the deploy. There is no
+# plaintext SQL dump path. Daily retention stays 14 (scripts/backup-create.sh).
 #
 # Optional env (GitHub #49):
 #   SKIP_ORIGIN_CHECK=1  — do not require git remote origin to match satisfecho/pos.
@@ -52,24 +53,14 @@ if [ -z "$CORS_VAL" ] || printf '%s' "$CORS_VAL" | grep -q '\*'; then
   rm -f config.env.bak
 fi
 
-# Backup database before any deployment steps so we never lose data
-BACKUP_DIR="${BACKUP_DIR:-./backups}"
-BACKUP_RETAIN="${BACKUP_RETAIN:-10}"
-mkdir -p "$BACKUP_DIR"
-if docker compose $COMPOSE_OPTS ps -q db 2>/dev/null | head -1 | grep -q .; then
-  BACKUP_FILE="${BACKUP_DIR}/pos_backup_$(date -u +%Y%m%d_%H%M%S).sql"
-  echo "Creating database backup: ${BACKUP_FILE}"
-  if docker compose $COMPOSE_OPTS exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' > "$BACKUP_FILE"; then
-    echo "Backup created ($(wc -c < "$BACKUP_FILE") bytes)."
-    # Retain only the last BACKUP_RETAIN backups
-    (cd "$BACKUP_DIR" && ls -t pos_backup_*.sql 2>/dev/null | tail -n +$((BACKUP_RETAIN + 1)) | while read -r f; do rm -f "$f"; done)
-  else
-    echo "::error::Database backup failed. Aborting deploy to avoid data loss."
-    exit 1
-  fi
-else
-  echo "Database container not running; skipping backup (virgin or first deploy)."
+# Encrypted, verified backup before any deployment step. The legacy plaintext
+# .sql dump path was removed in M10.1.2; it must never write into ./backups.
+DEPLOY_BACKUP="${DEPLOY_BACKUP:-./scripts/deploy-backup.sh}"
+if [ ! -x "$DEPLOY_BACKUP" ]; then
+  echo "::error::Missing pre-deploy backup script: $DEPLOY_BACKUP"
+  exit 1
 fi
+DEPLOY_COMPOSE_OPTS="$COMPOSE_OPTS" "$DEPLOY_BACKUP"
 
 # Fail before long builds if this checkout is not the expected GitHub repo (forks: SKIP_ORIGIN_CHECK=1).
 if [ "${SKIP_ORIGIN_CHECK:-0}" != "1" ]; then
@@ -202,11 +193,6 @@ docker compose $COMPOSE_OPTS exec -T front grep -oE 'name="app-version"[^>]*cont
 # Back container runs as uid 1000; catalog imports need to write to back/uploads
 mkdir -p back/uploads back/uploads/providers
 chown -R 1000:1000 back/uploads 2>/dev/null || sudo chown -R 1000:1000 back/uploads 2>/dev/null || true
-
-# Host backup directory (read-only /backups mount in the API container). Owner is
-# the operator account that runs scripts/backup-create.sh, not the container uid.
-mkdir -p backups
-chmod 700 backups
 
 echo "Bootstrap demo (virgin: create tenant 1 + tables + products; no-op if tenants exist)..."
 docker compose $COMPOSE_OPTS exec -T back python -m app.seeds.bootstrap_demo || true

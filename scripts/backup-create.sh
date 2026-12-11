@@ -35,6 +35,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 MANIFEST_TOOL="$SCRIPT_DIR/backup-manifest.py"
 COUNTS_SQL="$SCRIPT_DIR/backup-manifest-counts.sql"
+SET_TOOL="$SCRIPT_DIR/backup-set.py"
+PERMISSIONS_LIB="$SCRIPT_DIR/backup-permissions.sh"
 
 BACKUP_ROOT="${BACKUP_ROOT:-$REPO_ROOT/backups}"
 DAILY_DIR="$BACKUP_ROOT/daily"
@@ -62,6 +64,10 @@ done
 
 [[ "$KEEP" =~ ^[0-9]+$ ]] || fail "--keep must be a number"
 [[ -f "$COUNTS_SQL" ]] || fail "missing counts SQL: $COUNTS_SQL"
+[[ -f "$SET_TOOL" ]] || fail "missing complete-set verifier: $SET_TOOL"
+[[ -f "$PERMISSIONS_LIB" ]] || fail "missing permission policy: $PERMISSIONS_LIB"
+# shellcheck source=scripts/backup-permissions.sh
+source "$PERMISSIONS_LIB"
 
 PYTHON_BIN="$(command -v python3 || command -v python || true)"
 [[ -n "$PYTHON_BIN" ]] || fail "python3/python is required"
@@ -107,19 +113,16 @@ encrypt_file() {  # encrypt_file <src> <dst>
 
 sha256_of() { sha256sum "$1" | awk '{print $1}'; }
 
-checksum_matches() {  # checksum_matches <file>: compare file against <file>.sha256
-    local file="$1" sumfile="$1.sha256" expected actual
-    [[ -f "$sumfile" ]] || return 1
-    expected="$(awk '{print $1; exit}' "$sumfile")"
-    actual="$(sha256_of "$file")" || return 1
-    [[ "$expected" == "$actual" ]]
+is_complete_set() {  # payload + checksum + config + checksum + manifest
+    "$PYTHON_BIN" "$SET_TOOL" verify "$1" >/dev/null 2>&1
 }
 
 # ---------------------------------------------------------------------------
 # Concurrency + staging. Atomic mkdir: no flock dependency (Git Bash lacks it).
 # ---------------------------------------------------------------------------
 mkdir -p "$DAILY_DIR"
-chmod 700 "$BACKUP_ROOT" "$DAILY_DIR" 2>/dev/null || true
+backup_apply_dir_policy "$BACKUP_ROOT" "$DAILY_DIR" \
+    || fail "could not enforce backup directory permissions"
 
 LOCK_DIR="$BACKUP_ROOT/.lock"
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
@@ -245,6 +248,12 @@ mv -f "$STAGE/$CONFIG_ENC" "$DAILY_DIR/"
 mv -f "$STAGE/$CONFIG_ENC.sha256" "$DAILY_DIR/"
 mv -f "$STAGE/$SIDECAR" "$DAILY_DIR/"
 
+backup_apply_artifact_policy \
+    "$DAILY_DIR/$ARCHIVE_ENC" "$DAILY_DIR/$ARCHIVE_ENC.sha256" \
+    "$DAILY_DIR/$CONFIG_ENC" "$DAILY_DIR/$CONFIG_ENC.sha256" \
+    "$DAILY_DIR/$SIDECAR" \
+    || fail "could not enforce backup artifact permissions"
+
 if [[ -n "$RESULT_FILE" ]]; then
     "$PYTHON_BIN" "$MANIFEST_TOOL" pair --out "$RESULT_FILE" \
         "archive=$DAILY_DIR/$ARCHIVE_ENC" \
@@ -263,7 +272,7 @@ prune_daily() {
     mapfile -t archives < <(find "$DAILY_DIR" -maxdepth 1 -name 'pos-backup-*.tar.enc' -printf '%T@ %p\n' \
         | sort -rn | sed 's/^[0-9.]* //')
     for f in "${archives[@]}"; do
-        if checksum_matches "$f"; then
+        if is_complete_set "$f"; then
             verified+=("$f")
         fi
     done
@@ -280,6 +289,10 @@ prune_daily() {
     done
 }
 
+# A set that does not verify must never drive retention.
+if ! is_complete_set "$DAILY_DIR/$ARCHIVE_ENC"; then
+    fail "published backup set did not pass complete-set verification; pruning skipped"
+fi
 prune_daily
 
 echo ""

@@ -11,8 +11,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -91,6 +93,33 @@ echo "docker $*" >> "$GUARD_LOG"
 exit 0
 """
 
+DEPLOY_CREATE_STUB = """#!/usr/bin/env bash
+set -eu
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --result-file) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+echo "create" >> "$GUARD_LOG"
+[ "${GUARD_CREATE_EXIT:-0}" -eq 0 ] || exit "${GUARD_CREATE_EXIT}"
+cp "$GUARD_RESULT_SRC" "$out"
+"""
+
+DEPLOY_DB_UP_STUB = """#!/usr/bin/env bash
+echo "docker $*" >> "$GUARD_LOG"
+case "$*" in
+  *"ps -q db"*) echo "dbcontainer"; exit 0 ;;
+esac
+exit 0
+"""
+
+DEPLOY_DB_DOWN_STUB = """#!/usr/bin/env bash
+echo "docker $*" >> "$GUARD_LOG"
+exit 0
+"""
+
 
 def _stub(path: Path, body: str) -> None:
     path.write_text(body, encoding="utf-8", newline="\n")
@@ -125,7 +154,10 @@ def workspace(tmp_path: Path) -> SimpleNamespace:
     _stub(bin_dir / "curl", "#!/usr/bin/env bash\nexit 0\n")
 
     (root / "age-recipient.txt").write_text("age1testrecipient\n", encoding="utf-8")
-    (root / "age-identity.txt").write_text("AGE-SECRET-KEY-TEST\n", encoding="utf-8")
+    # M10.1.2: the private key lives outside the backup root.
+    keys = tmp_path / "keys"
+    keys.mkdir()
+    (keys / "age-identity.txt").write_text("AGE-SECRET-KEY-TEST\n", encoding="utf-8")
 
     env = dict(os.environ)
     env.update(
@@ -135,7 +167,7 @@ def workspace(tmp_path: Path) -> SimpleNamespace:
             "BACKUP_CONFIG_FILE": str(config),
             "BACKUP_ENCRYPTION": "age",
             "BACKUP_AGE_RECIPIENT_FILE": str(root / "age-recipient.txt"),
-            "BACKUP_AGE_IDENTITY_FILE": str(root / "age-identity.txt"),
+            "BACKUP_AGE_IDENTITY_FILE": str(keys / "age-identity.txt"),
             "POSTGRES_CONTAINER": "pgstub",
             "BACK_CONTAINER": "appstub",
             "STUB_LOG": str(tmp_path / "docker.log"),
@@ -246,7 +278,7 @@ def test_verify_rejects_tampered_archive(workspace) -> None:
     archive.write_bytes(archive.read_bytes() + b"tampered")
     result = _verify(workspace, str(archive))
     assert result.returncode != 0
-    assert "checksum mismatch" in result.stderr
+    assert "payload sha256 does not match" in result.stderr
 
 
 def test_verify_rejects_truncated_archive(workspace) -> None:
@@ -263,7 +295,7 @@ def test_verify_rejects_missing_sidecar(workspace) -> None:
     (archive.parent / (archive.name[: -len(".tar.enc")] + ".manifest.json")).unlink()
     result = _verify(workspace, str(archive))
     assert result.returncode != 0
-    assert "sidecar missing" in result.stderr
+    assert "manifest missing" in result.stderr
 
 
 def test_verify_rejects_invalid_sidecar_json(workspace) -> None:
@@ -345,18 +377,74 @@ def test_failed_backup_keeps_last_good_archive(workspace) -> None:
     assert check.returncode == 0, check.stdout + check.stderr
 
 
+def _write_complete_set(
+    daily: Path,
+    base: str,
+    *,
+    payload: bytes | None = None,
+    config: bytes = b"cfg",
+    payload_checksum: bool = True,
+    config_artifact: bool = True,
+    config_checksum: bool = True,
+    manifest: bool = True,
+    created_at: str = "2024-01-01T00:00:00Z",
+) -> Path:
+    daily.mkdir(parents=True, exist_ok=True)
+    payload = payload if payload is not None else f"payload-{base}".encode()
+    archive = daily / f"{base}.tar.enc"
+    config_file = daily / f"{base}.config.enc"
+    archive.write_bytes(payload)
+    if payload_checksum:
+        (daily / f"{archive.name}.sha256").write_text(
+            f"{_sha(payload)}  {archive.name}\n", encoding="utf-8"
+        )
+    if config_artifact:
+        config_file.write_bytes(config)
+    if config_checksum:
+        (daily / f"{config_file.name}.sha256").write_text(
+            f"{_sha(config)}  {config_file.name}\n", encoding="utf-8"
+        )
+    if manifest:
+        sidecar = {
+            "backup_version": 2,
+            "created_at": created_at,
+            "hostname": "testhost",
+            "commit": "abc1234",
+            "schema_version": 20261210120000,
+            "uploads": {"file_count": 1, "byte_size": len(payload)},
+            "counts": {"orders": 1},
+            "payload": {
+                "file": archive.name,
+                "sha256": _sha(payload),
+                "plain_sha256": "0" * 64,
+                "byte_size": len(payload),
+                "encryption": "age",
+            },
+            "config": {
+                "file": config_file.name,
+                "sha256": _sha(config),
+                "plain_sha256": "0" * 64,
+                "byte_size": len(config),
+                "encryption": "age",
+            },
+        }
+        (daily / f"{base}.manifest.json").write_text(
+            json.dumps(sidecar), encoding="utf-8"
+        )
+    return archive
+
+
+def _set_mtime(path: Path, day: int) -> None:
+    stamp = datetime(2024, 1, day, tzinfo=timezone.utc).timestamp()
+    os.utime(path, (stamp, stamp))
+
+
 def _seed_archives(daily: Path, count: int, *, start_day: int = 1) -> list[Path]:
     seeded = []
     for day in range(start_day, start_day + count):
         base = f"pos-backup-testhost-202401{day:02d}T000000Z"
-        archive = daily / f"{base}.tar.enc"
-        content = f"old-{day}".encode()
-        archive.write_bytes(content)
-        (daily / f"{base}.tar.enc.sha256").write_text(
-            f"{_sha(content)}  {base}.tar.enc\n", encoding="utf-8"
-        )
-        (daily / f"{base}.manifest.json").write_text("{}", encoding="utf-8")
-        (daily / f"{base}.config.enc").write_bytes(b"cfg")
+        archive = _write_complete_set(daily, base, created_at="2024-01-01T00:00:00Z")
+        _set_mtime(archive, day)
         seeded.append(archive)
     return seeded
 
@@ -379,6 +467,75 @@ def test_prune_keeps_newest_and_never_deletes_unverified(workspace) -> None:
     assert seeded[2] in remaining      # newest seeded archive kept
     assert unverified in remaining     # never prune what was not verified
     assert len(remaining) == 3
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["payload_bytes", "missing_config", "config_checksum", "payload_checksum"],
+)
+def test_prune_does_not_count_an_incomplete_set(workspace, variant: str) -> None:
+    daily = workspace.root / "daily"
+    daily.mkdir(parents=True, exist_ok=True)
+    seeded = _seed_archives(daily, 3)
+    oldest = seeded[0]
+    base = oldest.name[: -len(".tar.enc")]
+
+    if variant == "payload_bytes":
+        oldest.write_bytes(b"tampered-payload")
+    elif variant == "missing_config":
+        (daily / f"{base}.config.enc").unlink()
+    elif variant == "config_checksum":
+        (daily / f"{base}.config.enc.sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+    elif variant == "payload_checksum":
+        (daily / f"{oldest.name}.sha256").unlink()
+
+    result = _create(workspace, "--keep", "2")
+    assert result.returncode == 0, result.stderr
+
+    remaining = set(_archives(workspace.root))
+    # The broken set is never deleted; it also never counts toward the keep
+    # limit, so the oldest *verified* set is pruned instead.
+    assert oldest in remaining
+    assert seeded[1] not in remaining
+    assert seeded[2] in remaining
+
+
+def test_prune_never_deletes_the_newest_verified_set(workspace) -> None:
+    assert _create(workspace).returncode == 0
+    first = _archives(workspace.root)[0]
+    time.sleep(1.1)
+    second = _create(workspace, "--keep", "0")
+    assert second.returncode == 0, second.stderr
+
+    remaining = set(_archives(workspace.root))
+    newest = max(remaining, key=lambda p: p.stat().st_mtime)
+    assert newest in remaining
+    assert first not in remaining
+    assert _verify(workspace, str(newest)).returncode == 0
+
+
+def test_complete_set_cli_rejects_a_missing_config_artifact(workspace) -> None:
+    daily = workspace.root / "daily"
+    daily.mkdir(parents=True, exist_ok=True)
+    archive = _write_complete_set(daily, "pos-backup-testhost-20240101T000000Z")
+    base = archive.name[: -len(".tar.enc")]
+
+    def verify_cli() -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(REPO / "scripts" / "backup-set.py"), "verify", str(archive)],
+            capture_output=True,
+            text=True,
+            env=workspace.env,
+            cwd=str(workspace.tmp),
+        )
+
+    check = verify_cli()
+    assert check.returncode == 0, check.stderr
+
+    (daily / f"{base}.config.enc").unlink()
+    check = verify_cli()
+    assert check.returncode != 0
+    assert "config artifact" in check.stderr
 
 
 def _guard_repo(tmp_path: Path) -> tuple[Path, dict, Path]:
@@ -461,6 +618,208 @@ def test_reset_guard_can_require_full_verification(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# M10.1.2 pre-deploy backup: encrypted set + verification, never plaintext SQL.
+# ---------------------------------------------------------------------------
+
+
+def _deploy_repo(
+    tmp_path: Path, *, db_up: bool = True, existing_archive: bool = False
+) -> tuple[Path, dict, Path, Path]:
+    guard = tmp_path / "deploy"
+    (guard / "scripts").mkdir(parents=True)
+    shutil.copy(REPO / "scripts" / "deploy-backup.sh", guard / "scripts" / "deploy-backup.sh")
+    shutil.copy(
+        REPO / "scripts" / "backup-permissions.sh",
+        guard / "scripts" / "backup-permissions.sh",
+    )
+
+    root = tmp_path / "backups"
+    root.mkdir()
+    archive = root / "pos-backup-old.tar.enc"
+    if existing_archive:
+        archive.write_bytes(b"old set")
+
+    result_src = tmp_path / "result.json"
+    result_src.write_text(
+        json.dumps({"archive": str(archive)}), encoding="utf-8"
+    )
+
+    _stub(guard / "scripts" / "backup-create.sh", DEPLOY_CREATE_STUB)
+    _stub(guard / "scripts" / "backup-verify.sh", GUARD_VERIFY_STUB)
+
+    bin_dir = tmp_path / "deploy-bin"
+    bin_dir.mkdir()
+    _stub(bin_dir / "docker", DEPLOY_DB_UP_STUB if db_up else DEPLOY_DB_DOWN_STUB)
+
+    log = tmp_path / "deploy.log"
+    env = dict(os.environ)
+    env.update(
+        {
+            "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+            "BACKUP_ROOT": str(root),
+            "GUARD_LOG": str(log),
+            "GUARD_RESULT_SRC": str(result_src),
+            "DEPLOY_COMPOSE_OPTS": "--env-file config.env -f docker-compose.yml",
+        }
+    )
+    return guard, env, log, root
+
+
+def _deploy(guard: Path, env: dict, tmp_path: Path):
+    return _run(guard / "scripts" / "deploy-backup.sh", env=env, cwd=tmp_path)
+
+
+def test_deploy_creates_and_verifies_the_encrypted_set(tmp_path: Path) -> None:
+    guard, env, log, root = _deploy_repo(tmp_path)
+    result = _deploy(guard, env, tmp_path)
+    assert result.returncode == 0, result.stderr
+    lines = _read_log(log).splitlines()
+    assert "create" in lines
+    assert any(line.startswith("verify ") for line in lines)
+    assert list(root.glob("*.sql")) == []
+
+
+def test_deploy_aborts_when_backup_creation_fails(tmp_path: Path) -> None:
+    guard, env, log, root = _deploy_repo(tmp_path)
+    env["GUARD_CREATE_EXIT"] = "1"
+    result = _deploy(guard, env, tmp_path)
+    assert result.returncode != 0
+    assert "verify " not in _read_log(log)
+    assert list(root.glob("*.sql")) == []
+
+
+def test_deploy_aborts_when_verification_fails(tmp_path: Path) -> None:
+    guard, env, log, root = _deploy_repo(tmp_path)
+    env["GUARD_VERIFY_EXIT"] = "1"
+    result = _deploy(guard, env, tmp_path)
+    assert result.returncode != 0
+    assert any(line.startswith("verify ") for line in _read_log(log).splitlines())
+    assert list(root.glob("*.sql")) == []
+
+
+def test_deploy_allows_a_virgin_install(tmp_path: Path) -> None:
+    guard, env, log, _ = _deploy_repo(tmp_path, db_up=False)
+    result = _deploy(guard, env, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "Virgin database" in result.stdout
+    assert "create" not in _read_log(log).splitlines()
+
+
+def test_deploy_refuses_db_down_with_existing_sets(tmp_path: Path) -> None:
+    guard, env, log, _ = _deploy_repo(tmp_path, db_up=False, existing_archive=True)
+    result = _deploy(guard, env, tmp_path)
+    assert result.returncode != 0
+    assert "refusing to deploy" in result.stderr
+    assert "create" not in _read_log(log).splitlines()
+
+
+# ---------------------------------------------------------------------------
+# M10.1.2 recorded-commit worktree
+# ---------------------------------------------------------------------------
+
+
+def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def _worktree_repo(tmp_path: Path) -> tuple[Path, str, str]:
+    repo = tmp_path / "source"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@local.test")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "version.txt").write_text("one\n", encoding="utf-8")
+    _git(repo, "add", "version.txt")
+    _git(repo, "commit", "-q", "-m", "one")
+    first = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    (repo / "version.txt").write_text("two\n", encoding="utf-8")
+    _git(repo, "commit", "-q", "-am", "two")
+    return repo, first, _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+requires_git = pytest.mark.skipif(
+    shutil.which("git") is None, reason="git is required for worktree tests"
+)
+
+
+@requires_git
+def test_worktree_uses_the_recorded_commit_without_touching_checkout(tmp_path: Path) -> None:
+    repo, first, current = _worktree_repo(tmp_path)
+    dest = tmp_path / "worktree"
+    result = _run(
+        REPO / "scripts" / "git-worktree-at-commit.sh",
+        str(repo),
+        first[:7],
+        str(dest),
+        env=dict(os.environ),
+        cwd=tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == first
+    assert (dest / "version.txt").read_text(encoding="utf-8") == "one\n"
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == current
+
+
+@requires_git
+def test_worktree_fails_closed_for_an_unavailable_commit(tmp_path: Path) -> None:
+    repo, _, _ = _worktree_repo(tmp_path)
+    dest = tmp_path / "worktree"
+    result = _run(
+        REPO / "scripts" / "git-worktree-at-commit.sh",
+        str(repo),
+        "0" * 40,
+        str(dest),
+        env=dict(os.environ),
+        cwd=tmp_path,
+    )
+    assert result.returncode != 0
+    assert "unavailable" in result.stderr
+    assert not dest.exists()
+
+
+# ---------------------------------------------------------------------------
+# M10.1.2 Linux permission policy
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ownership policy")
+def test_permission_policy_is_group_read_only(tmp_path: Path) -> None:
+    root = tmp_path / "backups"
+    daily = root / "daily"
+    daily.mkdir(parents=True)
+    artifact = daily / "pos-backup-testhost-20240101T000000Z.tar.enc"
+    artifact.write_bytes(b"payload")
+
+    env = dict(os.environ)
+    env["BACKUP_GROUP_GID"] = str(os.getgid())
+    permissions = REPO / "scripts" / "backup-permissions.sh"
+    script = (
+        f'source "{permissions}"\n'
+        f'backup_apply_dir_policy "{root}" "{daily}"\n'
+        f'backup_apply_artifact_policy "{artifact}"\n'
+    )
+    result = subprocess.run(
+        [BASH, "-c", script], capture_output=True, text=True, env=env
+    )
+    assert result.returncode == 0, result.stderr
+
+    root_mode = root.stat().st_mode & 0o7777
+    daily_mode = daily.stat().st_mode & 0o7777
+    file_mode = artifact.stat().st_mode & 0o7777
+    assert root_mode == 0o2750
+    assert daily_mode == 0o2750
+    assert file_mode == 0o640
+    assert file_mode & 0o040 == 0o040  # group can read (backend status)
+    assert file_mode & 0o020 == 0  # group can never write
+    assert root_mode & 0o2000 == 0o2000  # setgid: new artifacts inherit the group
+
+
+# ---------------------------------------------------------------------------
 # M10.4a restore drill: it must fail closed before touching Docker.
 # ---------------------------------------------------------------------------
 
@@ -502,7 +861,7 @@ def test_drill_refuses_a_tampered_archive_before_creating_scratch_resources(work
 
     result = _drill(workspace, "--root", str(workspace.root), archive.name)
     assert result.returncode != 0
-    assert "checksum mismatch" in (result.stdout + result.stderr)
+    assert "payload sha256 does not match" in (result.stdout + result.stderr)
     log = _docker_log(workspace)
     assert "docker run" not in log
     assert "network create" not in log
@@ -518,3 +877,29 @@ def test_drill_refuses_full_verification_without_the_private_key(workspace) -> N
     assert result.returncode != 0
     assert "identity missing" in (result.stdout + result.stderr)
     assert "docker run" not in _docker_log(workspace)
+
+
+def test_drill_fails_when_the_recorded_commit_is_unavailable(workspace) -> None:
+    """A drill must never fall back to the current checkout's source."""
+    assert _create(workspace).returncode == 0
+    archive = _archives(workspace.root)[0]
+
+    stub_dir = workspace.tmp / "no-git-bin"
+    stub_dir.mkdir()
+    _stub(stub_dir / "git", "#!/usr/bin/env bash\nexit 128\n")
+    env = dict(workspace.env)
+    env["PATH"] = str(stub_dir) + os.pathsep + env["PATH"]
+
+    result = _drill(workspace, "--root", str(workspace.root), archive.name, env=env)
+    assert result.returncode != 0
+    assert "recorded commit is unavailable" in (result.stdout + result.stderr)
+    log = _docker_log(workspace)
+    assert "docker build" not in log
+    assert "docker run" not in log
+
+
+def test_drill_reconciles_timings_against_the_total() -> None:
+    body = (REPO / "scripts" / "backup-restore-drill.sh").read_text(encoding="utf-8")
+    assert '[[ "$CATEGORIES" -le "$MS_TOTAL" ]]' in body
+    assert "MS_OTHER=$(( MS_TOTAL - CATEGORIES ))" in body
+    assert "reconciliation:" in body
