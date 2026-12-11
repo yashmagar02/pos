@@ -157,7 +157,35 @@ pos-backup-Hermione-20261211T103137Z.tar.enc  sha256 4b4c512c4863cfbe17aa743cf79
 
 ### 4.3 CI
 
-Filled by the follow-up docs commit (the code push triggers the workflow).
+**No CI run exists for this commit: GitHub Actions is disabled on the repository.**
+The push to `india-pos-development` created no workflow run, and a manual
+dispatch was refused:
+
+```
+could not create workflow dispatch event: HTTP 422: Actions has been disabled for this repository.
+```
+
+The account has `push` but not `admin` on the repository, and
+`GET /repos/.../actions/permissions` returns `403`, so Actions cannot be
+re-enabled from here. The workflow file is unchanged; once Actions is
+re-enabled, the same push (or a re-run of the branch head) executes the normal
+jobs.
+
+Reported honestly, not as a pass:
+
+| Job | Result |
+|-----|--------|
+| Backend tests + migrations | **not run in CI** (local: 107 + 23/1-skip passed in `pos-back`) |
+| Frontend production build | **not run in CI** (local: exit 0) |
+| Print agent image + RAQM/Devanagari | **not run in CI** |
+| Compose configuration validation | **not run in CI** (local: `docker compose config --quiet` OK) |
+| Translation key parity | **not run in CI** (no i18n strings changed) |
+| Windows repo checks | **not run in CI** |
+| macOS repo checks | **not run in CI** — previously always cancelled by the runner, never a pass |
+
+For reference, the last run that did execute (48641792819, head `003d667eb`,
+M10.1) had 6/6 executable jobs green with macOS cancelled. That result does not
+cover this commit.
 
 ### 4.4 Evidence classes
 
@@ -216,6 +244,7 @@ Filled by the follow-up docs commit (the code push triggers the workflow).
 
 | Item | Value |
 |------|-------|
-| Implementation commit | recorded by the follow-up docs commit |
-| Final HEAD | recorded by the follow-up docs commit |
-| CI run | recorded by the follow-up docs commit |
+| Implementation commit | `4f5a0209d271facd27ef986223ae079276afff3d` |
+| Branch head at delivery | the implementation commit followed by one documentation-only commit (this report's CI note) |
+| CI run | **none** — Actions disabled on the repository (HTTP 422); see § 4.3 |
+| Previous run (M10.1 only) | 48641792819 — 6/6 executable jobs pass, macOS cancelled |
