@@ -40,6 +40,7 @@ echo "docker $*" >> "${STUB_LOG:-/dev/null}"
 case "$*" in
   *pg_dump*)               cat "$STUB_DUMP"; exit 0 ;;
   *pg_restore*--list*)     cat >/dev/null; exit 0 ;;
+  *info)                   exit 0 ;;
   *psql*"-f -"*)           cat >/dev/null
                            code="${STUB_COUNTS_EXIT:-0}"
                            [ "$code" -eq 0 ] || exit "$code"
@@ -121,6 +122,7 @@ def workspace(tmp_path: Path) -> SimpleNamespace:
     bin_dir.mkdir()
     _stub(bin_dir / "docker", DOCKER_STUB)
     _stub(bin_dir / "age", AGE_STUB)
+    _stub(bin_dir / "curl", "#!/usr/bin/env bash\nexit 0\n")
 
     (root / "age-recipient.txt").write_text("age1testrecipient\n", encoding="utf-8")
     (root / "age-identity.txt").write_text("AGE-SECRET-KEY-TEST\n", encoding="utf-8")
@@ -456,3 +458,63 @@ def test_reset_guard_can_require_full_verification(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "verify --full /fake/pos-backup-guard.tar.enc" in _read_log(log)
+
+
+# ---------------------------------------------------------------------------
+# M10.4a restore drill: it must fail closed before touching Docker.
+# ---------------------------------------------------------------------------
+
+
+def _drill(workspace, *args, env=None):
+    return _run(
+        REPO / "scripts" / "backup-restore-drill.sh",
+        *args,
+        env=env or workspace.env,
+        cwd=workspace.tmp,
+    )
+
+
+def _docker_log(workspace) -> str:
+    path = Path(workspace.env["STUB_LOG"])
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def test_drill_help_lists_the_isolation_boundary(workspace) -> None:
+    result = _drill(workspace, "--help")
+    assert result.returncode == 0, result.stderr
+    assert "isolated restore drill" in result.stdout
+    assert "Safety boundary" in result.stdout
+
+
+def test_drill_refuses_an_empty_backup_root(workspace) -> None:
+    empty = workspace.tmp / "empty-root"
+    empty.mkdir()
+    result = _drill(workspace, "--root", str(empty))
+    assert result.returncode != 0
+    assert "no archives" in result.stderr
+    assert "docker run" not in _docker_log(workspace)
+
+
+def test_drill_refuses_a_tampered_archive_before_creating_scratch_resources(workspace) -> None:
+    assert _create(workspace).returncode == 0
+    archive = _archives(workspace.root)[0]
+    archive.write_bytes(archive.read_bytes() + b"tampered")
+
+    result = _drill(workspace, "--root", str(workspace.root), archive.name)
+    assert result.returncode != 0
+    assert "checksum mismatch" in (result.stdout + result.stderr)
+    log = _docker_log(workspace)
+    assert "docker run" not in log
+    assert "network create" not in log
+
+
+def test_drill_refuses_full_verification_without_the_private_key(workspace) -> None:
+    assert _create(workspace).returncode == 0
+    archive = _archives(workspace.root)[0]
+    env = dict(workspace.env)
+    env["BACKUP_AGE_IDENTITY_FILE"] = str(workspace.tmp / "missing-identity.txt")
+
+    result = _drill(workspace, "--root", str(workspace.root), archive.name, env=env)
+    assert result.returncode != 0
+    assert "identity missing" in (result.stdout + result.stderr)
+    assert "docker run" not in _docker_log(workspace)

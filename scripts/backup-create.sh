@@ -154,7 +154,7 @@ docker exec -i "$POSTGRES_CONTAINER" pg_restore --list < "$STAGE/payload/pg_dump
 # 2. Uploads
 # ---------------------------------------------------------------------------
 echo "[2/7] uploads"
-docker exec "$BACK_CONTAINER" tar -C /app -cf - uploads | tar -C "$STAGE/payload" -xf - \
+MSYS_NO_PATHCONV=1 docker exec "$BACK_CONTAINER" tar -C /app -cf - uploads | tar -C "$STAGE/payload" -xf - \
     || fail "could not copy uploads from $BACK_CONTAINER"
 UPLOAD_FILES="$(find "$STAGE/payload/uploads" -type f | wc -l | tr -d ' ')"
 UPLOAD_BYTES="$(find "$STAGE/payload/uploads" -type f -printf '%s\n' | awk '{sum+=$1} END {print sum+0}')"
