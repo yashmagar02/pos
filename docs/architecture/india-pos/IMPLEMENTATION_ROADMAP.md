@@ -302,12 +302,17 @@ Split into four sub-milestones; see `M9_2_GAP_ANALYSIS.md` and `M9_2_IMPLEMENTAT
 
 **Plan:** `M10_BACKUP_DR.md` (implementation plan; backup creation, verification,
 daily retention, honest capability status and the demo-reset guard implemented in
-M10.1.1 — see `M10_1_1_COMPLETION_REPORT.md`).
+M10.1.1 — see `M10_1_1_COMPLETION_REPORT.md`; the local restore drill implemented
+in M10.4a — see `M10_RESTORE_RUNBOOK.md` and `M10_DRILL_REPORT.md`).
 **Today's state:** `GET /system/capabilities` reports the real state
 (`available` only when the newest archive verifies), create/verify scripts and a
-14-day verified daily retention exist, and the destructive demo reset refuses to
-run without a verified backup. Offsite upload, weekly/monthly tiers and the
-restore drill are still open (M10.2/M10.4).
+14-day verified daily retention exist, the destructive demo reset refuses to run
+without a verified backup, and one isolated restore drill has passed locally
+(normal + full verify, separate PostgreSQL 18 restore, exact counts, sequences,
+closed-day financial match, backend startup, uploads over HTTP). Still open:
+disk preflight/scheduling/weekly+monthly promotion (M10.2), offsite queue
+(M10.3), and the clean-host drill (M10.4b). Production stays blocked until
+M10.4b and the automated regression gates are demonstrated.
 
 | Field | Content |
 |-------|---------|

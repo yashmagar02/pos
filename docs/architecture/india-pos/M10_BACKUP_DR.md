@@ -191,24 +191,37 @@ checksum first, then decrypts, matches `payload.plain_sha256`, tests both tars,
 compares the internal manifest with the sidecar and runs `pg_restore --list`.
 The restore itself is the drill below (M10.4); the help text and output say so.
 
-**At rest:** weekly checksum of every retained archive (M10.2).
+**At rest:** periodic checksum of every retained archive (M10.2).
 
-**Monthly drill (the real proof), into a scratch database on the same host:**
+**Monthly drill (the real proof), into a scratch database on the same host.**
+This is implemented as `scripts/backup-restore-drill.sh` (M10.4a) and executed
+once; `M10_RESTORE_RUNBOOK.md` is the procedure and `M10_DRILL_REPORT.md` holds
+the measured result. The drill:
 
-1. Decrypt and checksum the newest daily archive.
-2. Create a throwaway database, `pg_restore` into it.
-3. Compare a fixed list of counts (orders, payments, order lines, products,
-   users, audit rows) against the manifest.
-4. Compare `SUM(amount)` of the payment ledger for a sampled closed day against
-   that day's day-close summary.
-5. Confirm the next order id / sequence is greater than the maximum in the dump
+1. Verifies the newest daily archive normally and with `--full`.
+2. Starts a **separate** PostgreSQL 18 container on its own network/volume
+   (no host-published database port), decrypts and `pg_restore`s into it with
+   `--exit-on-error --single-transaction`, and compares the restored schema
+   version with the manifest. It never restores over `pos-postgres`.
+3. Compares the ten `backup-manifest-counts.sql` counts against the manifest.
+4. Compares `SUM(amount_cents)` of the payment ledger for the newest closed day
+   against the application's own `GET /reports/sales` payment totals, using
+   identical predicates. There is no stored day-close table, so the app report is
+   the single authoritative aggregate; the runbook says so.
+5. Confirms every checked sequence is at or ahead of its table's maximum id
    (numbering is not reused).
-6. Spot-check three upload files referenced by products/tenants actually exist.
-7. Drop the scratch database, record the drill result and duration.
+6. Restores uploads, matches count/bytes, and fetches three restored files back
+   through the started backend, comparing bytes. Referenced-file presence is
+   checked, and reported as a limitation when the dataset references none.
+7. Starts the backend at the archive's recorded commit against the restored DB
+   and uploads, checks `/health`, `/health/db`, a public read-only endpoint and an
+   authenticated login, and confirms startup did not change the schema.
+8. Records timings, removes all scratch resources and plaintext, and re-checks the
+   source archive hash.
 
-**Clean-host drill (quarterly, at the pilot site):** same procedure on a machine
-with no prior data, plus the repo checkout, `config.env` restore, container
-start and a login. This is the only drill that proves RTO.
+**Clean-host drill (quarterly, at the pilot site) — M10.4b:** the same procedure
+on a machine with no prior data, plus the repo checkout, `config.env` restore,
+container start and a login. This is the only drill that proves RTO.
 
 A drill that fails is a **finding**, not a retry-until-green event. A backup
 that did not verify is reported as failed - never as "best effort".
@@ -234,12 +247,14 @@ Status reads the sidecar files, not a new table - **no migration in M10**.
 |-------|-------------|------------|
 | **M10.1** | `scripts/backup-create.sh` (dump + uploads + manifest + checksum, no encryption yet), `scripts/backup-verify.sh`, status endpoint, capability honesty fix | Two consecutive runs produce two parseable archives; verify fails on a truncated file; capabilities never claim a backup that does not exist |
 | **M10.1.1** | Correctness and safety patch: path visibility (`./backups:/backups:ro` + `BACKUP_ROOT`), real schema counts, age/gpg-only encryption with separately encrypted config, non-circular sidecar hashes, cwd-independent verification, incremental status hashing, fail-closed demo-reset guard, real tests | Two runs verify normal + full from any cwd; tampered/truncated/missing-sidecar archives rejected; no plaintext config in the backup root; reset blocked on any backup failure |
-| **M10.2** | Encryption (`age`/`gpg`), key setup doc, retention/pruning, sidecar manifests, disk-free guard | Archive is unreadable without the key; pruning never removes the last verified archive; a full disk fails loudly and leaves no partial archive |
-| **M10.3** | Offsite queue on WAN return, backlog warnings, status fields | Airlines-mode test: stop the destination, create two archives, restore the destination, both upload; backlog warning appears after 3 days |
-| **M10.4** | Automated drill script, `M10_RESTORE_RUNBOOK.md`, drill report template, one executed drill on the local stack, cron/systemd install doc | Drill restores into a scratch DB, matches manifest counts and a sampled day-close total, and is recorded with duration; the demo-reset cron refuses to run when the pre-wipe backup failed |
+| **M10.2** | Disk-space preflight and safe full-disk behaviour (refuse a run that cannot fit, no partial archive), backup schedule/timer install doc, weekly and monthly retention promotion with verification | A run that cannot fit fails loudly and leaves the last good archive; scheduled runs are installed and observable; promotion keeps the newest verified archive per tier |
+| **M10.3** | Offsite destination, WAN-return upload queue, backlog-age warnings, status/API/admin visibility | Airlines-mode test: stop the destination, create two archives, restore it, both upload; backlog warning appears after the threshold |
+| **M10.4a** | `scripts/backup-restore-drill.sh`, `M10_RESTORE_RUNBOOK.md`, one executed drill on the local stack, measured timings and Linux permission evidence — **delivered** (see `M10_DRILL_REPORT.md`) | Drill restores into a scratch DB, matches manifest counts and a closed-day total, starts the backend, and is recorded with duration |
+| **M10.4b** | Clean-host drill at the pilot site: fresh checkout, images, config, login, measured RTO | Same evidence on a machine with no prior data |
 
-M10 is "done" only after M10.4 plus a **clean-host** drill at the pilot site.
-Until then the roadmap row stays "in progress", not "delivered".
+M10 is "done" only after M10.4b plus the automated regression gates. Until then
+the roadmap row stays "in progress", not "delivered". M10.4a proves local restore
+correctness only; it is not production readiness.
 
 ---
 
@@ -290,7 +305,7 @@ Until then the roadmap row stays "in progress", not "delivered".
 | `test_backup_status.py` | pytest, tmp dirs + fake sidecars | status tolerates missing/partial/corrupt manifests; never reports a verified archive that is absent; sanitizes names |
 | `test_backup_retention.py` | pytest, tmp dirs | pruning keeps the newest verified archive per tier; refuses to delete when the new archive is unverified |
 | `backup-create.sh` self-check | shell, run in CI with a scratch DB | archive parses, manifest counts > 0, checksum matches |
-| `drill.sh` | manual + CI on the local stack | restore into scratch DB reproduces manifest counts and a sampled day-close total |
+| `backup-restore-drill.sh` | manual on the local stack; fail-closed cases in `test_backup_scripts.py` | restore into a scratch DB reproduces manifest counts and a closed-day total; refuses to start Docker on a bad archive, checksum or missing key |
 | Capability honesty | pytest | `local_backup` state matches the status source of truth |
 
 No Docker-heavy CI job is added for this; the container-based restore drill is
@@ -300,9 +315,13 @@ manual evidence, like the physical acceptance runs in M9.2.1.
 
 ## 15. Evidence expected from M10.4
 
-A drill report (`M10_DRILL_REPORT.md`) containing: date and host, archive name
-and size, checksum, decrypt time, restore time, row-count comparison table,
-sampled day-close comparison, sequence check, upload spot-checks, and the
-signature of the person who ran it. Screenshots or terminal captures are
-attached to the pilot acceptance pack. This plan file is the intent; the drill
-report is the proof.
+**M10.4a (delivered):** `M10_DRILL_REPORT.md` records date and host, the exact
+archive name/size/SHA-256, decrypt time, restore time, the row-count comparison
+table, the closed-day financial comparison, the sequence check, upload
+spot-checks, startup health, Linux permission evidence and the measured timings.
+This plan file is the intent; that report is the proof for local restore.
+
+**M10.4b (outstanding):** the same evidence from a clean host with no prior
+checkout, images or config, plus the measured RTO. Screenshots or terminal
+captures are attached to the pilot acceptance pack. Production stays blocked
+until M10.4b and the automated regression gates are demonstrated.

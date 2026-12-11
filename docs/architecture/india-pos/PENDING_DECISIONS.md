@@ -1,6 +1,6 @@
 # India POS - Pending Decisions
 
-**Updated:** M9.2.1 (security/idempotency hardening and automated acceptance done; physical WAN and hardware acceptance still pending - M9-ACC-01/02/03). **M10.1.1** backup creation, verification, daily retention, honest capability status and the destructive-reset guard are implemented and tested; offsite, weekly/monthly tiers and the restore drill remain (M10-01..05). **M8a.1** printing software delivered; hardware still pending. **M7b Windows 11 runtime acceptance completed** (see `WINDOWS_ACCEPTANCE_TEST_REPORT.md`).
+**Updated:** M9.2.1 (security/idempotency hardening and automated acceptance done; physical WAN and hardware acceptance still pending - M9-ACC-01/02/03). **M10.1.1** backup creation, verification, daily retention, honest capability status and the destructive-reset guard are implemented and tested. **M10.4a** ran one isolated local restore drill successfully (separate PostgreSQL 18, exact counts, sequences, closed-day financial match, backend startup, uploads over HTTP - see `M10_DRILL_REPORT.md`). Still open: disk preflight/scheduling/weekly+monthly promotion (M10.2), offsite queue (M10.3), clean-host drill (M10.4b), and the decisions below (M10-01..05). **M8a.1** printing software delivered; hardware still pending. **M7b Windows 11 runtime acceptance completed** (see `WINDOWS_ACCEPTANCE_TEST_REPORT.md`).
 **Purpose:** one visible list of decisions that block production activation.
 Development continues as scaffolding around every item; nothing here blocks code
 progress, tests, or deployment hardening.
@@ -24,11 +24,11 @@ progress, tests, or deployment hardening.
 | M9-ACC-01 | Physical WAN-isolation acceptance at a restaurant site (login, orders, cash and split cash, KOT/receipt print, KDS, inventory, reports, day close, online methods off, recovery) | M9 "definition of done" and any offline-operation sales claim | Pilot site | Pending - procedure in `M9_2_1_FIELD_ACCEPTANCE_REPORT.md`; automated parts passed |
 | M9-ACC-02 | Policy for browser site-data loss: keep the queue browser-only (with the staff warning now shipped) or add a second copy / print-before-sync rule | Operator SOP and the exact wording of the offline promise | Product owner | Pending - clearing site data provably destroys unsynced sales; product now warns |
 | M9-ACC-03 | Stripe test-mode end-to-end run with real test keys (intent create, timeout, confirm) | Pre-pilot payment sign-off | Dev team + restaurant | Pending - idempotency covered by unit tests only |
-| M10-01 | Accept RPO ≤ 24 h (nightly + day-close backup) or require PITR/WAL (< 1 h) | Backup design and the exact data-loss promise to the restaurant | Restaurant + product owner | Pending - create/verify implemented; RPO not yet promised |
+| M10-01 | Accept RPO ≤ 24 h (nightly + day-close backup) or require PITR/WAL (< 1 h) | Backup design and the exact data-loss promise to the restaurant | Restaurant + product owner | Pending - create/verify implemented and one restore proved locally; RPO not yet promised |
 | M10-02 | Offsite backup destination (S3-compatible endpoint, operator NAS, or none for pilot) and credential ownership | Offsite copy and disaster recovery beyond the same disk | Restaurant | Pending - `remote_backup` currently reports `not_configured` |
-| M10-03 | Backup encryption key custody, rotation, and staff-turnover procedure | Ability to restore any backup at all | Restaurant + product owner | Pending - losing the key makes every archive unreadable |
+| M10-03 | Backup encryption key custody, rotation, and staff-turnover procedure | Ability to restore any backup at all | Restaurant + product owner | Pending - a restore used a drill key held outside the repo; losing the real key makes every archive unreadable |
 | M10-04 | Minimum retention (proposal 14 daily / 8 weekly / 12 monthly) and the disk budget it implies | Pruning rules and disk sizing | Restaurant | Pending - 14 verified daily implemented; weekly/monthly not built |
-| M10-05 | Who runs the monthly restore drill and signs the drill report | M10 "definition of done" and any backup guarantee | Restaurant + dev team | Pending |
+| M10-05 | Who runs the monthly restore drill and signs the drill report | M10 "definition of done" and any backup guarantee | Restaurant + dev team | Pending - drill script and report template exist; owner not assigned |
 
 Detailed GST evidence format and the full question set (including GST-05, -06,
 -07, -09) are in `GST_CA_DECISION_REGISTER.md`.
