@@ -142,6 +142,16 @@ cd /development/pos
 
 That script runs `python -m app.seeds.reset_demo_data` inside the production `back` container. It is safe while the stack is up and does **not** touch other tenants.
 
+**M10.1.1 safety guard:** the wrapper now creates a backup with
+`scripts/backup-create.sh`, verifies that exact archive with
+`scripts/backup-verify.sh` (checksums, sidecar, config artifact — no private key
+needed), and only then runs the reset. Set `BACKUP_GUARD_FULL=1` to require
+decryption too, which needs the operator key mounted for the job. If backup
+creation, encryption, the verification key or verification itself fails, the
+script exits non-zero and **nothing is deleted**. There is no bypass flag; a host
+that cannot produce and verify a backup cannot run the reset. See
+`docs/architecture/india-pos/M10_BACKUP_DR.md` § 5.1 for the key files.
+
 **Host cron (preferred, UTC daily at 04:00):** on amvara9, install once as root (or the user that can run docker compose):
 
 ```bash

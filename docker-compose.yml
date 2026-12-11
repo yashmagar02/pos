@@ -38,11 +38,15 @@ services:
       - SAAS_PLAN_CURRENCY=${SAAS_PLAN_CURRENCY:-eur}
       - SAAS_STRIPE_PRICE_ID=${SAAS_STRIPE_PRICE_ID:-}
       - SAAS_STRIPE_WEBHOOK_SECRET=${SAAS_STRIPE_WEBHOOK_SECRET:-}
+      # Read-only view of host ./backups so /system/capabilities can report the
+      # real state. Creation stays on the host (scripts/backup-create.sh).
+      - BACKUP_ROOT=/backups
     volumes:
       - ./back:/app
       - ./back/uploads:/app/uploads
       - ./config.env:/app/config.env:ro
       - ./CHANGELOG.md:/app/CHANGELOG.md:ro
+      - ./backups:/backups:ro
     depends_on:
       db:
         condition: service_healthy

@@ -5,6 +5,11 @@
 #
 # Marketing local build without token: clone NNN_slug beside pos (e.g. ../083_wimpi); sync-all-marketing-sites.sh auto-discovers siblings.
 services:
+  back:
+    # Read-only repo view so backend tests can run scripts/ (backup scripts).
+    volumes:
+      - .:/repo:ro
+
   front:
     environment:
       - POS_REPO_ROOT=/repo

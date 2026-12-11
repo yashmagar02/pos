@@ -1147,54 +1147,101 @@ def health_db(session: Session = Depends(get_session)) -> dict:
         raise HTTPException(status_code=503, detail=f"Database error: {e}")
 
 
-def _local_backup_status() -> str:
+def _classify_backup_archive(archive, mtime: float) -> str:
+    """Return available/stale/failed for one archive, hashing incrementally."""
+    import hashlib
+    import json
+    import time
+    from datetime import datetime, timezone
+
+    sidecar = archive.with_name(archive.name[: -len(".tar.enc")] + ".manifest.json")
+    try:
+        manifest = json.loads(sidecar.read_text(encoding="utf-8"))
+        expected = manifest["payload"]["sha256"]
+        created_at = manifest.get("created_at")
+    except (OSError, ValueError, KeyError, TypeError):
+        return "failed"
+    if not isinstance(expected, str) or len(expected) != 64:
+        return "failed"
+
+    digest = hashlib.sha256()
+    try:
+        with archive.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return "failed"
+    if digest.hexdigest() != expected:
+        return "failed"
+
+    age_seconds = None
+    if isinstance(created_at, str):
+        try:
+            stamp = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            age_seconds = time.time() - stamp.timestamp()
+        except ValueError:
+            age_seconds = None
+    if age_seconds is None:
+        age_seconds = time.time() - mtime
+    return "stale" if age_seconds > 48 * 3600 else "available"
+
+
+def _local_backup_status(root: str | None = None) -> str:
     """
-    Return local backup status by checking for a verified backup archive.
-    
-    States:
-    - "available": at least one verified backup exists (checksum matches)
-    - "stale": backup exists but is older than 48 hours
-    - "unconfigured": no backup directory or no archives
-    - "failed": backup directory exists but latest archive failed verification
+    Report the real state of the backup directory visible to this container.
+
+    - "unconfigured": no daily directory, or no archives
+    - "failed":       latest archive missing sidecar/checksum or mismatching it
+    - "stale":        latest verified archive is older than 48 hours
+    - "available":    latest archive is verified and recent
+
+    The archive is hashed in 1 MiB chunks (never read whole into memory) and the
+    result is memoised per (archive, sidecar) size+mtime, so repeated capability
+    calls do not rehash a multi-gigabyte file.
     """
     import os
     from pathlib import Path
-    
-    backup_root = Path(os.getenv("BACKUP_ROOT", "/var/lib/pos/backups"))
+
+    backup_root = Path(root) if root is not None else Path(os.getenv("BACKUP_ROOT", "/backups"))
     daily_dir = backup_root / "daily"
-    
-    if not daily_dir.exists():
+    if not daily_dir.is_dir():
         return "unconfigured"
-    
-    # Find the most recent backup archive
-    archives = sorted(daily_dir.glob("pos-backup-*.tar.enc"), key=lambda p: p.stat().st_mtime, reverse=True)
+
+    try:
+        archives = sorted(
+            daily_dir.glob("pos-backup-*.tar.enc"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return "failed"
     if not archives:
         return "unconfigured"
-    
+
     latest = archives[0]
-    sha_file = latest.with_suffix(latest.suffix + ".sha256")
-    
-    if not sha_file.exists():
-        return "failed"
-    
-    # Verify checksum
     try:
-        with open(sha_file, "r") as f:
-            expected = f.read().strip().split()[0]
-        import hashlib
-        actual = hashlib.sha256(latest.read_bytes()).hexdigest()
-        if expected != actual:
-            return "failed"
-    except Exception:
+        stat = latest.stat()
+        sidecar = latest.with_name(latest.name[: -len(".tar.enc")] + ".manifest.json")
+        sidecar_stat = sidecar.stat()
+        cache_key = (
+            str(latest),
+            stat.st_size,
+            stat.st_mtime_ns,
+            sidecar_stat.st_size,
+            sidecar_stat.st_mtime_ns,
+        )
+    except OSError:
         return "failed"
-    
-    # Check age
-    import time
-    age_hours = (time.time() - latest.stat().st_mtime) / 3600
-    if age_hours > 48:
-        return "stale"
-    
-    return "available"
+
+    cached = getattr(_local_backup_status, "_cache", None)
+    if cached and cached[0] == cache_key:
+        return cached[1]
+
+    status = _classify_backup_archive(latest, stat.st_mtime)
+    _local_backup_status._cache = (cache_key, status)
+    return status
 
 
 @app.get("/system/capabilities")

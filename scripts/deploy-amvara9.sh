@@ -203,6 +203,11 @@ docker compose $COMPOSE_OPTS exec -T front grep -oE 'name="app-version"[^>]*cont
 mkdir -p back/uploads back/uploads/providers
 chown -R 1000:1000 back/uploads 2>/dev/null || sudo chown -R 1000:1000 back/uploads 2>/dev/null || true
 
+# Host backup directory (read-only /backups mount in the API container). Owner is
+# the operator account that runs scripts/backup-create.sh, not the container uid.
+mkdir -p backups
+chmod 700 backups
+
 echo "Bootstrap demo (virgin: create tenant 1 + tables + products; no-op if tenants exist)..."
 docker compose $COMPOSE_OPTS exec -T back python -m app.seeds.bootstrap_demo || true
 

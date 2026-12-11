@@ -131,6 +131,9 @@ DOCKER_GID="$(sed -n 's/^DOCKER_GID=//p' config.env | head -1)"; DOCKER_GID="${D
 chown "$DOCKER_UID:$DOCKER_GID" config.env
 mkdir -p back/uploads
 chown -R "$DOCKER_UID:$DOCKER_GID" back/uploads
+# Host backup directory, mounted read-only into the API container as /backups.
+mkdir -p backups
+chmod 700 backups
 
 # Refuse placeholder secrets: PRODUCTION=true means the app would not boot anyway.
 if grep -q '^SECRET_KEY=CHANGE_THIS' config.env || grep -q '^POSTGRES_PASSWORD=CHANGE_THIS' config.env; then

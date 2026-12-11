@@ -1,7 +1,11 @@
 # M10 - Backup and Disaster Recovery: Implementation Plan
 
-**Status:** PLAN ONLY. No backup code exists yet; nothing in this document is
-implemented or tested.
+**Status:** Partially implemented.
+**M10.1.1 (2026-12-11):** backup creation, verification, daily retention, honest
+capability reporting and the fail-closed demo-reset guard are implemented and
+tested — see `M10_1_1_COMPLETION_REPORT.md` for the exact evidence. A real
+restore drill, offsite upload and weekly/monthly promotion are **not** implemented
+(M10.2/M10.4).
 **Branch:** `india-pos-development`
 **Depends on:** M7 (LAN deployment), M9 (offline queue semantics)
 **Feeds:** M11 (security review), M12 (pilot packaging)
@@ -28,10 +32,10 @@ minimum needed to turn it into "yes, with a measured and drilled loss window".
 | Product/provider/tenant images live in the host bind mount `./back/uploads` | `docker-compose.yml` | Disk loss = images gone even if the DB survives |
 | Integration secrets (Stripe, Revolut, AEAT, TSE, SMTP) live in database columns | `back/app/models.py` | A DB dump contains live credentials; it must never leave the host unencrypted |
 | `config.env` (DB password, `SECRET_KEY`, refresh key) is outside git and not backed up | repo root | A clean-host restore cannot start without it |
-| **No backup job, script, cron or restore script exists** | `scripts/`, `back/app/` | Nothing to restore from |
-| `GET /system/capabilities` reports `local_backup: "available"` with no backup behind it | `back/app/main.py` (~line 1221) | The status document currently lies to staff and to the pilot acceptance pack |
+| **Resolved in M10.1.1:** backup creation, verification, daily retention and the reset guard exist | `scripts/backup-*.sh`, `scripts/backup-manifest.py` | Nothing to restore from only until the first scheduled run |
+| **Resolved in M10.1.1:** `GET /system/capabilities` reports the real state | `back/app/main.py` (`_local_backup_status`) | `available` only with a verified archive; `unconfigured`/`stale`/`failed` otherwise |
 | `remote_backup` is derived from `backup_s3_*` settings that do not exist in `settings.py` | `back/app/main.py` (~1211-1218) | Always `not_configured`; honest, but no offsite path exists |
-| A destructive cron already runs daily on production (demo data reset, tenant 1) | `docs/0001-ci-cd-amvara9.md` | A wipe currently happens with no safety copy taken first |
+| **Resolved in M10.1.1:** the demo-reset cron takes and verifies a backup first | `scripts/reset-demo-data-on-server.sh` | A failed backup now blocks the wipe (fail-closed, no bypass) |
 
 **First principle for M10:** a backup that has not been restored is a hypothesis.
 The deliverable is not a script, it is a *drill*.
@@ -71,26 +75,69 @@ columns in that dump. Encryption is therefore mandatory, not optional.
 
 ## 5. Archive format, encryption, integrity
 
+Implemented layout (one run writes five files, all under `daily/`):
+
 ```
-pos-backup-<host>-<YYYYMMDDTHHMMSSZ>.tar   # pg_dump custom file + uploads/ + MANIFEST.json
-pos-backup-<host>-<YYYYMMDDTHHMMSSZ>.tar.enc
-pos-backup-<host>-<YYYYMMDDTHHMMSSZ>.tar.enc.sha256
+pos-backup-<host>-<YYYYMMDDTHHMMSSZ>.tar.enc          # pg_dump custom + uploads/ + MANIFEST.json
+pos-backup-<host>-<YYYYMMDDTHHMMSSZ>.tar.enc.sha256   # sha256 of the encrypted payload
+pos-backup-<host>-<YYYYMMDDTHHMMSSZ>.config.enc       # tar of config.env, encrypted separately
+pos-backup-<host>-<YYYYMMDDTHHMMSSZ>.config.enc.sha256
+pos-backup-<host>-<YYYYMMDDTHHMMSSZ>.manifest.json    # external sidecar, published last
 ```
 
-* `MANIFEST.json` inside the archive: product version/commit, schema version,
-  dump format, table row counts for a fixed list of key tables, uploads file
-  count and byte size, creation time, host name. The same manifest is written as
-  a **sidecar** next to the archive so status can be read without decrypting.
-* **Encryption:** authenticated encryption only - `age` (preferred, single
-  binary) or `gpg --symmetric --cipher-algo AES256`. `openssl enc -aes-256-cbc
-  -pbkdf2` is a documented fallback, not the default, because it is unauthenticated.
+* `MANIFEST.json` **inside** the payload: `backup_version: 2`, creation time,
+  host name, commit, `schema_version`, `pg_dump_format`, `payload_members`,
+  uploads `file_count`/`byte_size`, and `counts` for `order`, `orderitem`,
+  `order_payment`, `product`, `user`, `reservation`, `waiting_list_entry`,
+  `print_job`, `order_change_event`, `tenant_activity_event`. Counts are whole
+  database counts (never filtered to tenant 1) and are produced by
+  `scripts/backup-manifest-counts.sql`; a SQL error aborts the run.
+* The internal manifest **never contains a hash of its own archive** (that is
+  circular and could never verify). All hashes live in the external sidecar:
+  `payload{file,sha256,plain_sha256,byte_size,encryption}` and the same block
+  for `config`, plus `created_at`/`hostname`/`commit`/`schema_version`/`counts`
+  copied from the internal manifest. `scripts/backup-manifest.py compare` checks
+  the two agree.
+* **Encryption:** `age` or GnuPG only. No OpenSSL fallback and no unencrypted
+  archive exists in the code path at all. If the method or recipient is
+  unavailable the run fails **before** publishing anything.
+  `BACKUP_ENCRYPTION=auto|age|gpg`, recipients from
+  `BACKUP_AGE_RECIPIENT_FILE` (default `<backup_root>/age-recipient.txt`) or
+  `BACKUP_GPG_RECIPIENT`.
 * **Key custody:** recipient public key lives on the server; the private key
   never does. An operator holds it offline (and a second copy in the
   restaurant's safe / password manager). Losing the key means losing every
   backup - this is stated in the runbook, and the key is included in the drill.
-* **Checksum:** SHA-256 of the encrypted archive, verified on every read, every
-  upload and every drill.
+* **Checksum:** SHA-256 of each encrypted artifact in its `.sha256` file and in
+  the sidecar, verified before any decryption. `plain_sha256` binds the
+  decrypted tar, so a swapped archive with a matching outer file cannot pass.
 * **Compression:** inside `pg_dump -Fc` and tar; no extra layer needed.
+* **Publication:** everything is staged under `<backup_root>/.staging-*` with
+  `umask 077`, moved into `daily/` with same-filesystem `mv`, and the sidecar is
+  moved last - a sidecar therefore means a complete set. Failures leave the
+  previous good archive untouched.
+* **Concurrency:** an atomic `mkdir <backup_root>/.lock` serialises runs (no
+  `flock` dependency; Git Bash lacks it). A crashed run leaves the lock behind
+  and the next run refuses with the exact command to clear it.
+
+### 5.1 Host path, container path, keys
+
+| Item | Value |
+|------|-------|
+| Host backup root | `<repo>/backups` (created `0700` by `install-local.sh` and `scripts/deploy-amvara9.sh`; git-ignored) |
+| Container path | `/backups`, mounted **read-only** from `./backups` on the `back` service |
+| API env | `BACKUP_ROOT=/backups` |
+| Creation | host only (`scripts/backup-create.sh`), never from an HTTP request |
+| Public key / recipient | `<backup_root>/age-recipient.txt` or `BACKUP_GPG_RECIPIENT` |
+| Private key | operator-side only: `BACKUP_AGE_IDENTITY_FILE` (default `<backup_root>/age-identity.txt`, must not exist on the server) or a gpg secret key |
+| Runtime config source | `BACKUP_CONFIG_FILE` (default `<repo>/config.env`); missing file fails the run |
+
+The API container cannot write backups, cannot read the private key, and only
+needs the sidecar + archive bytes to answer `local_backup`.
+
+The demo-reset guard (`scripts/reset-demo-data-on-server.sh`) uses normal
+verification by default (no key on the server); `BACKUP_GUARD_FULL=1` makes it
+decrypt as well, which requires the operator key to be present for that job.
 
 ---
 
@@ -115,6 +162,10 @@ server (PostgreSQL 18) and no extra image is built. No long-running HTTP task.
 ## 7. Retention and offsite copy
 
 * Layout: `<backup_root>/daily/`, `weekly/`, `monthly/`, `pending-upload/`.
+* **Implemented (M10.1.1):** daily tier only, keep 14 (`BACKUP_RETENTION_DAILY`).
+  Pruning lists by modification time, verifies each candidate's `.sha256` before
+  considering it, never removes the newest verified archive, and never removes
+  an archive that failed verification. A failed run never reaches pruning.
 * Deletion rule: an archive is deleted only when a **newer verified** archive of
   the same tier exists. Never delete the newest verified archive of any tier.
 * The last N archives are kept regardless of age, so a restaurant closed for a
@@ -135,7 +186,12 @@ server (PostgreSQL 18) and no extra image is built. No long-running HTTP task.
 passes, checksum written, manifest sidecar written. Any failure marks the run
 `failed` and leaves the previous good archive untouched.
 
-**At rest:** weekly checksum of every retained archive.
+**`backup-verify.sh --full` is not a restore.** It verifies the encrypted
+checksum first, then decrypts, matches `payload.plain_sha256`, tests both tars,
+compares the internal manifest with the sidecar and runs `pg_restore --list`.
+The restore itself is the drill below (M10.4); the help text and output say so.
+
+**At rest:** weekly checksum of every retained archive (M10.2).
 
 **Monthly drill (the real proof), into a scratch database on the same host:**
 
@@ -177,6 +233,7 @@ Status reads the sidecar files, not a new table - **no migration in M10**.
 | Phase | Deliverable | Acceptance |
 |-------|-------------|------------|
 | **M10.1** | `scripts/backup-create.sh` (dump + uploads + manifest + checksum, no encryption yet), `scripts/backup-verify.sh`, status endpoint, capability honesty fix | Two consecutive runs produce two parseable archives; verify fails on a truncated file; capabilities never claim a backup that does not exist |
+| **M10.1.1** | Correctness and safety patch: path visibility (`./backups:/backups:ro` + `BACKUP_ROOT`), real schema counts, age/gpg-only encryption with separately encrypted config, non-circular sidecar hashes, cwd-independent verification, incremental status hashing, fail-closed demo-reset guard, real tests | Two runs verify normal + full from any cwd; tampered/truncated/missing-sidecar archives rejected; no plaintext config in the backup root; reset blocked on any backup failure |
 | **M10.2** | Encryption (`age`/`gpg`), key setup doc, retention/pruning, sidecar manifests, disk-free guard | Archive is unreadable without the key; pruning never removes the last verified archive; a full disk fails loudly and leaves no partial archive |
 | **M10.3** | Offsite queue on WAN return, backlog warnings, status fields | Airlines-mode test: stop the destination, create two archives, restore the destination, both upload; backlog warning appears after 3 days |
 | **M10.4** | Automated drill script, `M10_RESTORE_RUNBOOK.md`, drill report template, one executed drill on the local stack, cron/systemd install doc | Drill restores into a scratch DB, matches manifest counts and a sampled day-close total, and is recorded with duration; the demo-reset cron refuses to run when the pre-wipe backup failed |

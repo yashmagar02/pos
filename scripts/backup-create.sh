@@ -1,232 +1,288 @@
 #!/usr/bin/env bash
-# M10.1 - POS Backup Creation Script
-# Creates a verified backup archive: pg_dump -Fc + uploads + manifest + checksum
-# Usage: ./scripts/backup-create.sh [--verify-only]
+# M10.1.1 - create one verified POS backup.
+#
+# What is captured:
+#   pg_dump.custom  full PostgreSQL dump (custom format)
+#   uploads/        back/uploads as seen by the app container
+#   MANIFEST.json   internal manifest (contents, counts, commit, schema version)
+# Plus, encrypted as a separate artifact outside the payload tar:
+#   config.env      runtime configuration (secrets stay encrypted)
+#
+# Encryption: age or GnuPG only. There is no unencrypted and no OpenSSL path.
+# If the configured method or recipient is unavailable the run fails before
+# anything is published.
+#
+# Layout (BACKUP_ROOT defaults to <repo>/backups):
+#   daily/pos-backup-<host>-<UTC>.tar.enc            payload
+#   daily/pos-backup-<host>-<UTC>.tar.enc.sha256     sha256 of the encrypted payload
+#   daily/pos-backup-<host>-<UTC>.config.enc         tar of config.env, encrypted
+#   daily/pos-backup-<host>-<UTC>.config.enc.sha256
+#   daily/pos-backup-<host>-<UTC>.manifest.json      external sidecar, published last
+#
+# Usage: ./scripts/backup-create.sh [--result-file PATH] [--keep N]
+#   --result-file  JSON {archive,sidecar,config,sha256} of this exact run
+#   --keep         daily archives to retain (default 14)
+#
+# Env: BACKUP_ROOT, BACKUP_CONFIG_FILE, BACKUP_ENCRYPTION=auto|age|gpg,
+#      BACKUP_AGE_RECIPIENT_FILE, BACKUP_GPG_RECIPIENT,
+#      POSTGRES_CONTAINER, BACK_CONTAINER, POSTGRES_USER, POSTGRES_DB,
+#      BACKUP_RETENTION_DAILY.
 
 set -euo pipefail
+umask 077
 
-# Configuration
-BACKUP_ROOT="${BACKUP_ROOT:-/var/lib/pos/backups}"
-DAILY_DIR="${BACKUP_ROOT}/daily"
-WEEKLY_DIR="${BACKUP_ROOT}/weekly"
-MONTHLY_DIR="${BACKUP_ROOT}/monthly"
-PENDING_UPLOAD_DIR="${BACKUP_ROOT}/pending-upload"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+MANIFEST_TOOL="$SCRIPT_DIR/backup-manifest.py"
+COUNTS_SQL="$SCRIPT_DIR/backup-manifest-counts.sql"
 
-# Container names
+BACKUP_ROOT="${BACKUP_ROOT:-$REPO_ROOT/backups}"
+DAILY_DIR="$BACKUP_ROOT/daily"
 POSTGRES_CONTAINER="${POSTGRES_CONTAINER:-pos-postgres}"
 BACK_CONTAINER="${BACK_CONTAINER:-pos-back}"
+PG_USER="${POSTGRES_USER:-pos}"
+PG_DB="${POSTGRES_DB:-pos}"
+CONFIG_FILE="${BACKUP_CONFIG_FILE:-$REPO_ROOT/config.env}"
+ENCRYPTION="${BACKUP_ENCRYPTION:-auto}"
+AGE_RECIPIENT_FILE="${BACKUP_AGE_RECIPIENT_FILE:-$BACKUP_ROOT/age-recipient.txt}"
+GPG_RECIPIENT="${BACKUP_GPG_RECIPIENT:-}"
+KEEP="${BACKUP_RETENTION_DAILY:-14}"
+RESULT_FILE=""
 
-# Timestamp for this run
-TIMESTAMP="$(date -u +'%Y%m%dT%H%M%SZ')"
-HOSTNAME="$(hostname -s)"
-ARCHIVE_BASE="pos-backup-${HOSTNAME}-${TIMESTAMP}"
-ARCHIVE_TAR="${ARCHIVE_BASE}.tar"
-ARCHIVE_ENC="${ARCHIVE_TAR}.enc"
-ARCHIVE_SHA="${ARCHIVE_ENC}.sha256"
+fail() { echo "ERROR: $*" >&2; exit 1; }
 
-# Paths inside the archive
-PG_DUMP_FILE="pg_dump.custom"
-UPLOADS_DIR="uploads"
-MANIFEST_FILE="MANIFEST.json"
-
-# Required tools check
-for cmd in docker tar sha256sum; do
-    command -v "$cmd" >/dev/null 2>&1 || { echo "ERROR: $cmd not found" >&2; exit 1; }
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --result-file) RESULT_FILE="${2:-}"; shift 2 ;;
+        --keep) KEEP="${2:-}"; shift 2 ;;
+        --help|-h) sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) fail "unknown argument: $1" ;;
+    esac
 done
 
-# Ensure backup directories exist
-mkdir -p "$DAILY_DIR" "$WEEKLY_DIR" "$MONTHLY_DIR" "$PENDING_UPLOAD_DIR"
+[[ "$KEEP" =~ ^[0-9]+$ ]] || fail "--keep must be a number"
+[[ -f "$COUNTS_SQL" ]] || fail "missing counts SQL: $COUNTS_SQL"
 
-# Temp workspace
-WORKDIR="$(mktemp -d -t pos-backup-XXXXXX)"
-trap 'rm -rf "$WORKDIR"' EXIT
-
-echo "=== POS Backup ${TIMESTAMP} ==="
-echo "Workdir: $WORKDIR"
-echo "Target:  ${DAILY_DIR}/${ARCHIVE_ENC}"
+PYTHON_BIN="$(command -v python3 || command -v python || true)"
+[[ -n "$PYTHON_BIN" ]] || fail "python3/python is required"
+for cmd in docker tar sha256sum; do
+    command -v "$cmd" >/dev/null 2>&1 || fail "$cmd not found"
+done
 
 # ---------------------------------------------------------------------------
-# 1. pg_dump -Fc from the postgres container
+# Encryption method: decide up front so a missing key fails before any work.
 # ---------------------------------------------------------------------------
-echo "[1/6] Creating PostgreSQL custom-format dump..."
-docker exec "$POSTGRES_CONTAINER" pg_dump -U pos -d pos -Fc > "${WORKDIR}/${PG_DUMP_FILE}"
-if [[ ! -s "${WORKDIR}/${PG_DUMP_FILE}" ]]; then
-    echo "ERROR: pg_dump produced empty output" >&2
-    exit 1
+if [[ "$ENCRYPTION" == "auto" ]]; then
+    if command -v age >/dev/null 2>&1 && [[ -s "$AGE_RECIPIENT_FILE" ]]; then
+        ENCRYPTION="age"
+    elif command -v gpg >/dev/null 2>&1 && [[ -n "$GPG_RECIPIENT" ]]; then
+        ENCRYPTION="gpg"
+    else
+        fail "no encryption available: install age and set BACKUP_AGE_RECIPIENT_FILE, or set BACKUP_GPG_RECIPIENT"
+    fi
 fi
-echo "       $(ls -lh "${WORKDIR}/${PG_DUMP_FILE}" | awk '{print $5}')"
 
-# Verify the dump can be listed
-echo "[2/6] Verifying dump integrity (pg_restore --list)..."
-docker exec "$POSTGRES_CONTAINER" pg_restore --list < "${WORKDIR}/${PG_DUMP_FILE}" >/dev/null
+case "$ENCRYPTION" in
+    age)
+        command -v age >/dev/null 2>&1 || fail "BACKUP_ENCRYPTION=age but age is not installed"
+        [[ -s "$AGE_RECIPIENT_FILE" ]] || fail "BACKUP_ENCRYPTION=age but recipient file is missing: $AGE_RECIPIENT_FILE"
+        ;;
+    gpg)
+        command -v gpg >/dev/null 2>&1 || fail "BACKUP_ENCRYPTION=gpg but gpg is not installed"
+        [[ -n "$GPG_RECIPIENT" ]] || fail "BACKUP_ENCRYPTION=gpg but BACKUP_GPG_RECIPIENT is empty"
+        ;;
+    *) fail "BACKUP_ENCRYPTION must be auto, age or gpg (got '$ENCRYPTION')" ;;
+esac
 
-# ---------------------------------------------------------------------------
-# 2. Copy uploads from the back container (bind-mounted to host at ./back/uploads)
-# ---------------------------------------------------------------------------
-echo "[3/6] Archiving uploads..."
-mkdir -p "${WORKDIR}/${UPLOADS_DIR}"
-# The uploads directory is bind-mounted from host ./back/uploads to /app/uploads in the container
-docker exec "$BACK_CONTAINER" tar -C /app -cf - uploads 2>/dev/null | tar -C "${WORKDIR}" -xf -
-# Count files and bytes
-UPLOAD_FILES=$(find "${WORKDIR}/${UPLOADS_DIR}" -type f 2>/dev/null | wc -l | tr -d ' ')
-UPLOAD_BYTES=$(du -sb "${WORKDIR}/${UPLOADS_DIR}" 2>/dev/null | awk '{print $1}' || echo 0)
-echo "       ${UPLOAD_FILES} files, ${UPLOAD_BYTES} bytes"
+[[ -f "$CONFIG_FILE" ]] || fail "runtime config not found: $CONFIG_FILE (set BACKUP_CONFIG_FILE)"
 
-# ---------------------------------------------------------------------------
-# 3. Create manifest
-# ---------------------------------------------------------------------------
-echo "[4/6] Creating manifest..."
-COMMIT_HASH="$(git -C "$(dirname "$0")/.." rev-parse --short HEAD 2>/dev/null || echo unknown)"
-SCHEMA_VERSION="$(docker exec "$POSTGRES_CONTAINER" psql -U pos -d pos -tAc "SELECT COALESCE(MAX(version),0) FROM schema_version" 2>/dev/null || echo 0)"
-
-# Key table row counts for the manifest
-get_count() {
-    docker exec "$POSTGRES_CONTAINER" psql -U pos -d pos -tAc "SELECT COUNT(*) FROM $1 WHERE tenant_id = 1" 2>/dev/null || echo 0
+encrypt_file() {  # encrypt_file <src> <dst>
+    local src="$1" dst="$2"
+    if [[ "$ENCRYPTION" == "age" ]]; then
+        age --recipient "$(tr -d '[:space:]' < "$AGE_RECIPIENT_FILE")" --output "$dst" "$src"
+    else
+        gpg --batch --yes --quiet --encrypt --recipient "$GPG_RECIPIENT" --cipher-algo AES256 --output "$dst" "$src"
+    fi
 }
 
-ORDERS_COUNT=$(get_count '"order"')
-PAYMENTS_COUNT=$(get_count 'order_payment')
-ITEMS_COUNT=$(get_count 'orderitem')
-PRODUCTS_COUNT=$(get_count 'product')
-USERS_COUNT=$(get_count '"user"')
-AUDIT_COUNT=$(get_count 'order_audit')
+sha256_of() { sha256sum "$1" | awk '{print $1}'; }
 
-cat > "${WORKDIR}/${MANIFEST_FILE}" <<EOF
+checksum_matches() {  # checksum_matches <file>: compare file against <file>.sha256
+    local file="$1" sumfile="$1.sha256" expected actual
+    [[ -f "$sumfile" ]] || return 1
+    expected="$(awk '{print $1; exit}' "$sumfile")"
+    actual="$(sha256_of "$file")" || return 1
+    [[ "$expected" == "$actual" ]]
+}
+
+# ---------------------------------------------------------------------------
+# Concurrency + staging. Atomic mkdir: no flock dependency (Git Bash lacks it).
+# ---------------------------------------------------------------------------
+mkdir -p "$DAILY_DIR"
+chmod 700 "$BACKUP_ROOT" "$DAILY_DIR" 2>/dev/null || true
+
+LOCK_DIR="$BACKUP_ROOT/.lock"
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    fail "another backup is running (lock: $LOCK_DIR). If it is stale: rm -rf '$LOCK_DIR'"
+fi
+
+STAGE="$(mktemp -d "$BACKUP_ROOT/.staging-XXXXXX")"
+cleanup() { rm -rf "$STAGE"; rmdir "$LOCK_DIR" 2>/dev/null || true; }
+trap cleanup EXIT
+
+TIMESTAMP="$(date -u +'%Y%m%dT%H%M%SZ')"
+HOST_SHORT="$(hostname -s 2>/dev/null || hostname)"
+BASE="pos-backup-${HOST_SHORT}-${TIMESTAMP}"
+ARCHIVE_ENC="${BASE}.tar.enc"
+CONFIG_ENC="${BASE}.config.enc"
+SIDECAR="${BASE}.manifest.json"
+
+mkdir -p "$STAGE/payload"
+echo "=== POS backup ${TIMESTAMP} ==="
+echo "target: $DAILY_DIR/$ARCHIVE_ENC"
+
+# ---------------------------------------------------------------------------
+# 1. Full database dump + readability check
+# ---------------------------------------------------------------------------
+echo "[1/7] pg_dump"
+docker exec "$POSTGRES_CONTAINER" pg_dump -U "$PG_USER" -d "$PG_DB" -Fc > "$STAGE/payload/pg_dump.custom"
+[[ -s "$STAGE/payload/pg_dump.custom" ]] || fail "pg_dump produced no output"
+docker exec -i "$POSTGRES_CONTAINER" pg_restore --list < "$STAGE/payload/pg_dump.custom" > /dev/null \
+    || fail "pg_restore --list rejected the dump"
+
+# ---------------------------------------------------------------------------
+# 2. Uploads
+# ---------------------------------------------------------------------------
+echo "[2/7] uploads"
+docker exec "$BACK_CONTAINER" tar -C /app -cf - uploads | tar -C "$STAGE/payload" -xf - \
+    || fail "could not copy uploads from $BACK_CONTAINER"
+UPLOAD_FILES="$(find "$STAGE/payload/uploads" -type f | wc -l | tr -d ' ')"
+UPLOAD_BYTES="$(find "$STAGE/payload/uploads" -type f -printf '%s\n' | awk '{sum+=$1} END {print sum+0}')"
+
+# ---------------------------------------------------------------------------
+# 3. Counts + schema version. Any SQL error aborts; never a fake zero.
+# ---------------------------------------------------------------------------
+echo "[3/7] manifest counts"
+COUNTS_JSON="$(docker exec -i "$POSTGRES_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" \
+    -v ON_ERROR_STOP=1 -tA -f - < "$COUNTS_SQL")" || fail "manifest count query failed"
+COUNTS_JSON="$(printf '%s' "$COUNTS_JSON" | tr -d '\n')"
+[[ -n "$COUNTS_JSON" ]] || fail "manifest count query returned nothing"
+"$PYTHON_BIN" -c 'import json,sys; json.loads(sys.argv[1])' "$COUNTS_JSON" \
+    || fail "manifest counts are not valid JSON"
+
+SCHEMA_VERSION="$(docker exec "$POSTGRES_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" \
+    -v ON_ERROR_STOP=1 -tA -c 'SELECT COALESCE(MAX(version), 0) FROM schema_version')" \
+    || fail "schema_version query failed"
+SCHEMA_VERSION="$(printf '%s' "$SCHEMA_VERSION" | tr -d '[:space:]')"
+[[ "$SCHEMA_VERSION" =~ ^[0-9]+$ ]] || fail "unexpected schema_version: '$SCHEMA_VERSION'"
+
+COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+CREATED_AT="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+
+cat > "$STAGE/payload/MANIFEST.json" <<EOF
 {
-  "backup_version": 1,
-  "created_at": "$(date -u +'%Y-%m-%dT%H:%M:%SZ')",
-  "hostname": "${HOSTNAME}",
-  "commit": "${COMMIT_HASH}",
+  "backup_version": 2,
+  "created_at": "${CREATED_AT}",
+  "hostname": "${HOST_SHORT}",
+  "commit": "${COMMIT}",
   "schema_version": ${SCHEMA_VERSION},
   "pg_dump_format": "custom",
-  "pg_dump_file": "${PG_DUMP_FILE}",
-  "uploads_dir": "${UPLOADS_DIR}",
-  "uploads_file_count": ${UPLOAD_FILES},
-  "uploads_byte_size": ${UPLOAD_BYTES},
-  "table_counts": {
-    "orders": ${ORDERS_COUNT},
-    "payments": ${PAYMENTS_COUNT},
-    "order_items": ${ITEMS_COUNT},
-    "products": ${PRODUCTS_COUNT},
-    "users": ${USERS_COUNT},
-    "audit_rows": ${AUDIT_COUNT}
-  },
-  "verification": {
-    "pg_restore_list_ok": true,
-    "tar_test_ok": false,
-    "sha256": null
-  }
+  "payload_members": ["pg_dump.custom", "uploads", "MANIFEST.json"],
+  "uploads": {"file_count": ${UPLOAD_FILES}, "byte_size": ${UPLOAD_BYTES}},
+  "counts": ${COUNTS_JSON}
 }
 EOF
+"$PYTHON_BIN" "$MANIFEST_TOOL" validate --kind internal "$STAGE/payload/MANIFEST.json"
 
 # ---------------------------------------------------------------------------
-# 4. Create tar archive (pg_dump + uploads + manifest)
+# 4. Payload tar + encrypt (plaintext tar removed immediately)
 # ---------------------------------------------------------------------------
-echo "[5/6] Creating tar archive..."
-tar -C "${WORKDIR}" -cf "${WORKDIR}/${ARCHIVE_TAR}" "${PG_DUMP_FILE}" "${UPLOADS_DIR}" "${MANIFEST_FILE}"
-echo "       $(ls -lh "${WORKDIR}/${ARCHIVE_TAR}" | awk '{print $5}')"
-
-# Test the tar can be listed
-tar -tf "${WORKDIR}/${ARCHIVE_TAR}" >/dev/null
-# Update manifest with tar test result
-sed -i 's/"tar_test_ok": false/"tar_test_ok": true/' "${WORKDIR}/${MANIFEST_FILE}"
-# Re-create tar with updated manifest
-tar -C "${WORKDIR}" -cf "${WORKDIR}/${ARCHIVE_TAR}" "${PG_DUMP_FILE}" "${UPLOADS_DIR}" "${MANIFEST_FILE}"
-
-# ---------------------------------------------------------------------------
-# 5. Checksum the tar (before encryption)
-# ---------------------------------------------------------------------------
-TAR_SHA256=$(sha256sum "${WORKDIR}/${ARCHIVE_TAR}" | awk '{print $1}')
-echo "       SHA256: ${TAR_SHA256}"
+echo "[4/7] payload archive"
+tar -C "$STAGE/payload" -cf "$STAGE/$ARCHIVE_ENC.plain.tar" pg_dump.custom uploads MANIFEST.json
+tar -tf "$STAGE/$ARCHIVE_ENC.plain.tar" > /dev/null || fail "payload tar is not readable"
+PAYLOAD_PLAIN_SHA="$(sha256_of "$STAGE/$ARCHIVE_ENC.plain.tar")"
+encrypt_file "$STAGE/$ARCHIVE_ENC.plain.tar" "$STAGE/$ARCHIVE_ENC"
+rm -f "$STAGE/$ARCHIVE_ENC.plain.tar"
+PAYLOAD_SHA="$(sha256_of "$STAGE/$ARCHIVE_ENC")"
+PAYLOAD_BYTES="$(stat -c '%s' "$STAGE/$ARCHIVE_ENC" 2>/dev/null || wc -c < "$STAGE/$ARCHIVE_ENC")"
+printf '%s  %s\n' "$PAYLOAD_SHA" "$ARCHIVE_ENC" > "$STAGE/$ARCHIVE_ENC.sha256"
 
 # ---------------------------------------------------------------------------
-# 6. Encrypt (age preferred, gpg fallback, openssl last resort)
+# 5. Runtime config, encrypted separately. Never published in plaintext.
 # ---------------------------------------------------------------------------
-echo "[6/6] Encrypting archive..."
-ENCRYPTED=false
+echo "[5/7] runtime config"
+mkdir -p "$STAGE/config"
+cp "$CONFIG_FILE" "$STAGE/config/config.env"
+tar -C "$STAGE/config" -cf "$STAGE/$CONFIG_ENC.plain.tar" config.env
+CONFIG_PLAIN_SHA="$(sha256_of "$STAGE/$CONFIG_ENC.plain.tar")"
+encrypt_file "$STAGE/$CONFIG_ENC.plain.tar" "$STAGE/$CONFIG_ENC"
+rm -rf "$STAGE/config" "$STAGE/$CONFIG_ENC.plain.tar"
+CONFIG_SHA="$(sha256_of "$STAGE/$CONFIG_ENC")"
+CONFIG_BYTES="$(stat -c '%s' "$STAGE/$CONFIG_ENC" 2>/dev/null || wc -c < "$STAGE/$CONFIG_ENC")"
+printf '%s  %s\n' "$CONFIG_SHA" "$CONFIG_ENC" > "$STAGE/$CONFIG_ENC.sha256"
 
-# age: check for public key file
-AGE_PUBKEY="${AGE_PUBKEY:-/etc/pos/backup.age.pub}"
-if command -v age >/dev/null 2>&1 && [[ -f "$AGE_PUBKEY" ]]; then
-    age -r "$(cat "$AGE_PUBKEY")" -o "${WORKDIR}/${ARCHIVE_ENC}" "${WORKDIR}/${ARCHIVE_TAR}"
-    ENCRYPTED=true
-    echo "       encrypted with age"
-# gpg: check for public key
-elif command -v gpg >/dev/null 2>&1 && gpg --list-keys "pos-backup@local" >/dev/null 2>&1; then
-    gpg --encrypt --recipient "pos-backup@local" --cipher-algo AES256 --output "${WORKDIR}/${ARCHIVE_ENC}" "${WORKDIR}/${ARCHIVE_TAR}"
-    ENCRYPTED=true
-    echo "       encrypted with gpg"
-# openssl: fallback (unauthenticated, documented)
-elif command -v openssl >/dev/null 2>&1; then
-    # Use a key derived from a passphrase file that must exist
-    OPENSSL_PASS_FILE="${OPENSSL_PASS_FILE:-/etc/pos/backup.openssl.pass}"
-    if [[ -f "$OPENSSL_PASS_FILE" ]]; then
-        openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -in "${WORKDIR}/${ARCHIVE_TAR}" -out "${WORKDIR}/${ARCHIVE_ENC}" -pass file:"$OPENSSL_PASS_FILE"
-        ENCRYPTED=true
-        echo "       encrypted with openssl (fallback, UNAUTHENTICATED)"
-    else
-        echo "ERROR: No encryption method available. Provide age pubkey, gpg key, or openssl pass file." >&2
-        exit 1
-    fi
-else
-    echo "ERROR: No encryption tool available (age/gpg/openssl)" >&2
-    exit 1
+# ---------------------------------------------------------------------------
+# 6. External sidecar (holds the hashes; the internal manifest never does)
+# ---------------------------------------------------------------------------
+echo "[6/7] sidecar manifest"
+"$PYTHON_BIN" "$MANIFEST_TOOL" sidecar \
+    --internal "$STAGE/payload/MANIFEST.json" \
+    --out "$STAGE/$SIDECAR" \
+    --payload-file "$ARCHIVE_ENC" --payload-sha256 "$PAYLOAD_SHA" \
+    --payload-plain-sha256 "$PAYLOAD_PLAIN_SHA" --payload-bytes "$PAYLOAD_BYTES" \
+    --config-file "$CONFIG_ENC" --config-sha256 "$CONFIG_SHA" \
+    --config-plain-sha256 "$CONFIG_PLAIN_SHA" --config-bytes "$CONFIG_BYTES" \
+    --encryption "$ENCRYPTION"
+
+# ---------------------------------------------------------------------------
+# 7. Publish atomically. Sidecar last, so its presence means a complete set.
+# ---------------------------------------------------------------------------
+echo "[7/7] publish"
+[[ ! -e "$DAILY_DIR/$ARCHIVE_ENC" ]] || fail "an archive named $ARCHIVE_ENC already exists"
+mv -f "$STAGE/$ARCHIVE_ENC" "$DAILY_DIR/"
+mv -f "$STAGE/$ARCHIVE_ENC.sha256" "$DAILY_DIR/"
+mv -f "$STAGE/$CONFIG_ENC" "$DAILY_DIR/"
+mv -f "$STAGE/$CONFIG_ENC.sha256" "$DAILY_DIR/"
+mv -f "$STAGE/$SIDECAR" "$DAILY_DIR/"
+
+if [[ -n "$RESULT_FILE" ]]; then
+    "$PYTHON_BIN" "$MANIFEST_TOOL" pair --out "$RESULT_FILE" \
+        "archive=$DAILY_DIR/$ARCHIVE_ENC" \
+        "sidecar=$DAILY_DIR/$SIDECAR" \
+        "config=$DAILY_DIR/$CONFIG_ENC" \
+        "sha256=$PAYLOAD_SHA" \
+        "created_at=$CREATED_AT"
 fi
 
 # ---------------------------------------------------------------------------
-# 7. Final checksum of encrypted archive
+# Retention: verify each candidate, keep the newest KEEP verified, never the
+# newest verified, never an unverified archive, never a partial run's files.
 # ---------------------------------------------------------------------------
-ENC_SHA256=$(sha256sum "${WORKDIR}/${ARCHIVE_ENC}" | awk '{print $1}')
-echo "${ENC_SHA256}  ${ARCHIVE_ENC}" > "${WORKDIR}/${ARCHIVE_SHA}"
-echo "       Encrypted SHA256: ${ENC_SHA256}"
-
-# Update manifest with final checksum
-sed -i "s/\"sha256\": null/\"sha256\": \"${ENC_SHA256}\"/" "${WORKDIR}/${MANIFEST_FILE}"
-
-# ---------------------------------------------------------------------------
-# 8. Move to daily directory (atomic)
-# ---------------------------------------------------------------------------
-mv "${WORKDIR}/${ARCHIVE_ENC}" "${DAILY_DIR}/"
-mv "${WORKDIR}/${ARCHIVE_SHA}" "${DAILY_DIR}/"
-
-# Also write a sidecar manifest (readable without decryption)
-cp "${WORKDIR}/${MANIFEST_FILE}" "${DAILY_DIR}/${ARCHIVE_BASE}.manifest.json"
-
-echo ""
-echo "=== Backup created successfully ==="
-echo "Archive:  ${DAILY_DIR}/${ARCHIVE_ENC}"
-echo "Checksum: ${DAILY_DIR}/${ARCHIVE_SHA}"
-echo "Manifest: ${DAILY_DIR}/${ARCHIVE_BASE}.manifest.json"
-echo ""
-
-# ---------------------------------------------------------------------------
-# 9. Prune old daily backups (keep 14, but never delete the newest verified)
-# ---------------------------------------------------------------------------
-prune_tier() {
-    local tier_dir="$1"
-    local keep="$2"
-    local prefix="pos-backup-${HOSTNAME}-"
-    
-    # List verified archives (those with .sha256 present and matching)
-    mapfile -t verified < <(ls -1t "${tier_dir}"/${prefix}*.tar.enc 2>/dev/null | while read -r f; do
-        if [[ -f "${f}.sha256" ]] && sha256sum -c "${f}.sha256" >/dev/null 2>&1; then
-            echo "$f"
+prune_daily() {
+    local verified=() archives=() f
+    mapfile -t archives < <(find "$DAILY_DIR" -maxdepth 1 -name 'pos-backup-*.tar.enc' -printf '%T@ %p\n' \
+        | sort -rn | sed 's/^[0-9.]* //')
+    for f in "${archives[@]}"; do
+        if checksum_matches "$f"; then
+            verified+=("$f")
         fi
-    done)
-    
-    if [[ ${#verified[@]} -le $keep ]]; then
-        return 0
-    fi
-    
-    # Keep the newest 'keep' verified archives, delete older ones
-    for ((i=keep; i<${#verified[@]}; i++)); do
-        old="${verified[i]}"
-        echo "Pruning old backup: $(basename "$old")"
-        rm -f "$old" "${old}.sha256" "${tier_dir}/$(basename "$old" .tar.enc).manifest.json"
+    done
+    local count=${#verified[@]}
+    [[ "$count" -gt "$KEEP" ]] || return 0
+    local i old
+    for ((i = KEEP; i < count; i++)); do
+        old="${verified[$i]}"
+        [[ "$old" == "${verified[0]}" ]] && continue
+        local prefix="${old%.tar.enc}"
+        echo "prune: $(basename "$old")"
+        rm -f "$old" "$old.sha256" "${prefix}.manifest.json" \
+              "${prefix}.config.enc" "${prefix}.config.enc.sha256"
     done
 }
 
-echo "Pruning old daily backups (keep 14)..."
-prune_tier "$DAILY_DIR" 14
+prune_daily
 
-echo "Done."
+echo ""
+echo "backup OK: $DAILY_DIR/$ARCHIVE_ENC"
+echo "sha256:    $PAYLOAD_SHA"
+echo "encrypted: $ENCRYPTION"
