@@ -111,12 +111,27 @@ DEPLOY_DB_UP_STUB = """#!/usr/bin/env bash
 echo "docker $*" >> "$GUARD_LOG"
 case "$*" in
   *"ps -q db"*) echo "dbcontainer"; exit 0 ;;
+  *"ps -a -q db"*) echo "dbcontainer"; exit 0 ;;
+  *"volume ls"*) exit 0 ;;
 esac
 exit 0
 """
 
 DEPLOY_DB_DOWN_STUB = """#!/usr/bin/env bash
 echo "docker $*" >> "$GUARD_LOG"
+case "$*" in
+  *"ps -q db"*) exit 0 ;;
+  *"ps -a -q db"*)
+    if [ "${STUB_DB_STOPPED:-0}" -eq 1 ]; then
+      echo "dbcontainer"
+    fi
+    exit 0 ;;
+  *"volume ls"*)
+    if [ "${STUB_VOLUME_EXISTS:-0}" -eq 1 ]; then
+      echo "pos_pgdata"
+    fi
+    exit 0 ;;
+esac
 exit 0
 """
 
@@ -705,12 +720,25 @@ def test_deploy_allows_a_virgin_install(tmp_path: Path) -> None:
     assert "create" not in _read_log(log).splitlines()
 
 
-def test_deploy_refuses_db_down_with_existing_sets(tmp_path: Path) -> None:
-    guard, env, log, _ = _deploy_repo(tmp_path, db_up=False, existing_archive=True)
+def test_deploy_refuses_when_stopped_container_exists(tmp_path: Path) -> None:
+    """A stopped database container means existing data; must not deploy without backup."""
+    guard, env, log, _ = _deploy_repo(tmp_path, db_up=False)
+    # The stub returns "dbcontainer" for "ps -q db" but we need "ps -a -q db" to also return it
+    env["STUB_DB_STOPPED"] = "1"
     result = _deploy(guard, env, tmp_path)
     assert result.returncode != 0
+    assert "existing database detected" in result.stderr
     assert "refusing to deploy" in result.stderr
-    assert "create" not in _read_log(log).splitlines()
+
+
+def test_deploy_refuses_when_data_volume_exists(tmp_path: Path) -> None:
+    """A PostgreSQL data volume means existing data; must not deploy without backup."""
+    guard, env, log, _ = _deploy_repo(tmp_path, db_up=False)
+    env["STUB_VOLUME_EXISTS"] = "1"
+    result = _deploy(guard, env, tmp_path)
+    assert result.returncode != 0
+    assert "existing database detected" in result.stderr
+    assert "refusing to deploy" in result.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -817,6 +845,84 @@ def test_permission_policy_is_group_read_only(tmp_path: Path) -> None:
     assert file_mode & 0o040 == 0o040  # group can read (backend status)
     assert file_mode & 0o020 == 0  # group can never write
     assert root_mode & 0o2000 == 0o2000  # setgid: new artifacts inherit the group
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ownership policy")
+def test_linux_acceptance_backend_uid_can_read_not_write(tmp_path: Path) -> None:
+    """Test that the actual backend UID/GID (1000:1000) can read but not write backups."""
+    import pwd
+    import grp
+
+    root = tmp_path / "backups"
+    daily = root / "daily"
+    daily.mkdir(parents=True)
+    artifact = daily / "pos-backup-testhost-20240101T000000Z.tar.enc"
+    artifact.write_bytes(b"payload-bytes" * 1024)
+
+    # Apply the permission policy
+    env = dict(os.environ)
+    env["BACKUP_GROUP_GID"] = "1000"
+    permissions = REPO / "scripts" / "backup-permissions.sh"
+    script = (
+        f'source "{permissions}"\n'
+        f'backup_apply_dir_policy "{root}" "{daily}"\n'
+        f'backup_apply_artifact_policy "{artifact}"\n'
+    )
+    result = subprocess.run(
+        [BASH, "-c", script], capture_output=True, text=True, env=env
+    )
+    assert result.returncode == 0, result.stderr
+
+    # Verify mode bits
+    root_mode = root.stat().st_mode & 0o7777
+    daily_mode = daily.stat().st_mode & 0o7777
+    file_mode = artifact.stat().st_mode & 0o7777
+    assert root_mode == 0o2750
+    assert daily_mode == 0o2750
+    assert file_mode == 0o640
+
+    # Test read access as uid 1000 (backend user)
+    # Use sudo if available, otherwise skip this specific check
+    try:
+        result = subprocess.run(
+            ["sudo", "-u", "#1000", "cat", str(artifact)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, f"backend uid 1000 cannot read artifact: {result.stderr}"
+    except FileNotFoundError:
+        pytest.skip("sudo not available, cannot test effective UID access")
+
+    # Test write denied as uid 1000
+    result = subprocess.run(
+        ["sudo", "-u", "#1000", "sh", "-c", f"echo test > {artifact}"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0, "backend uid 1000 should not be able to write artifact"
+
+    # Test delete denied as uid 1000
+    result = subprocess.run(
+        ["sudo", "-u", "#1000", "rm", str(artifact)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0, "backend uid 1000 should not be able to delete artifact"
+
+    # Test private key inaccessible
+    key_dir = tmp_path / "keys"
+    key_dir.mkdir()
+    key_file = key_dir / "age-identity.txt"
+    key_file.write_text("AGE-SECRET-KEY\n")
+    key_file.chmod(0o600)
+    key_file.chown(0, 0)
+
+    result = subprocess.run(
+        ["sudo", "-u", "#1000", "cat", str(key_file)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0, "backend uid 1000 should not be able to read private key"
 
 
 # ---------------------------------------------------------------------------

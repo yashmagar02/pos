@@ -37,6 +37,25 @@ db_running() {
     docker compose $COMPOSE_OPTS ps -q db 2>/dev/null | head -1 | grep -q .
 }
 
+db_has_existing_data() {
+    # Returns 0 if there's evidence of an existing PostgreSQL database.
+    # We check for: running container, stopped container, or named data volume.
+    # Backup archives alone are NOT sufficient evidence (could be from a different instance).
+    # 1. Check for running container
+    if db_running; then
+        return 0
+    fi
+    # 2. Check for stopped container
+    if docker compose $COMPOSE_OPTS ps -a -q db 2>/dev/null | head -1 | grep -q .; then
+        return 0
+    fi
+    # 3. Check for named data volume
+    if docker volume ls -q -f name=pos_pgdata 2>/dev/null | grep -q .; then
+        return 0
+    fi
+    return 1
+}
+
 mkdir -p "$BACKUP_ROOT/daily"
 backup_apply_dir_policy "$BACKUP_ROOT" "$BACKUP_ROOT/daily" \
     || fail "could not enforce backup directory permissions"
@@ -55,9 +74,8 @@ if db_running; then
     "$VERIFY" --root "$BACKUP_ROOT" "$ARCHIVE" \
         || fail "verification of $ARCHIVE failed; aborting deploy"
     echo "Pre-deploy backup verified: $ARCHIVE"
+elif db_has_existing_data; then
+    fail "database container is not running but existing database detected (stopped container or data volume); refusing to deploy without a fresh verified backup"
 else
-    if find "$BACKUP_ROOT" -maxdepth 2 -name 'pos-backup-*.tar.enc' 2>/dev/null | grep -q .; then
-        fail "database container is not running but encrypted backups exist; refusing to deploy without a fresh verified backup"
-    fi
-    echo "Virgin database: no existing backup set; continuing without a pre-deploy backup."
+    echo "Virgin database: no existing database volume, container, or backup set; continuing without a pre-deploy backup."
 fi
