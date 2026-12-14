@@ -1299,6 +1299,17 @@ def _preflight(workspace, **overrides):
     return _run(REPO / "scripts" / "backup-preflight.sh", env=env, cwd=workspace.tmp)
 
 
+def test_preflight_help_prints_the_whole_header(workspace) -> None:
+    """The header documents the model; a truncated help hid it (blank comment line)."""
+    result = _run(
+        REPO / "scripts" / "backup-preflight.sh", "--help", env=workspace.env, cwd=workspace.tmp
+    )
+    assert result.returncode == 0, result.stderr
+    assert "peak  = 3 x D_est + 2 x Utar + Udisk + K" in result.stdout
+    assert "BACKUP_STAGING_DIR" in result.stdout
+    assert "--stage-check" in result.stdout
+
+
 def _create_refused_by_preflight(workspace):
     env = dict(workspace.env)
     env["BACKUP_MIN_FREE_BYTES"] = "1000000000000"  # 1 TB reserve: cannot fit

@@ -81,7 +81,7 @@ refuse_after_capture() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --help|-h) awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print} NR>1 && !/^#/ {exit}' "${BASH_SOURCE[0]}"; exit 0 ;;
+        --help|-h) awk 'NR>1 { if (/^#/) { sub(/^# ?/, ""); print } else exit }' "${BASH_SOURCE[0]}"; exit 0 ;;
         --stage-check) MODE="stage"; PAYLOAD_DIR="${2:-}"; shift 2 ;;
         *) refuse "unknown argument: $1" ;;
     esac
