@@ -165,11 +165,15 @@ GET /repos/yashmagar02/pos/actions/permissions → HTTP 403
 gh run list --repo yashmagar02/pos --limit 3  → newest run 2026-12-10
 ```
 
-No run exists for `c402aa0d4`, `062028e06`, `be118221d` or `6f5180052`. The
-account does not hold repository administration, so this cannot be enabled from
-here. **Do not read local runs as CI validation.** Required actions are listed in
-`M10_CI_RECOVERY_CHECKLIST.md` (enable Actions, minimal workflow permission,
-branch protection requiring `India POS CI`).
+No run exists for `c402aa0d4`, `062028e06`, `be118221d`, `6f5180052`, `1fe1df9e9`,
+`12ce949df` or `fa835c510`. Rechecked on 2026-12-14: the three workflows are
+listed `active` and `india-pos-ci.yml` still triggers on a push to
+`india-pos-development`, so the trigger is not the cause — the gate is disabled
+or restricted at repository level. The account holds `push`/`triage` but not
+`admin` (`gh api repos/yashmagar02/pos --jq .permissions`), so this cannot be
+enabled from here. **Do not read local runs as CI validation.** Required actions
+are listed in `M10_CI_RECOVERY_CHECKLIST.md` (enable Actions, minimal workflow
+permission, branch protection requiring `India POS CI`).
 
 ---
 

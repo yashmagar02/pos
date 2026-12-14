@@ -11,6 +11,14 @@ The workflow files are valid and unchanged in intent
 Nothing in the repository prevents them from running; the switch is at the
 repository level.
 
+**Rechecked 2026-12-14 (M10.2a):** `gh workflow list --repo yashmagar02/pos --all`
+reports all three workflows `active`, and `india-pos-ci.yml` still triggers on a
+push to `india-pos-development`. `gh api …/actions/permissions` still returns
+**HTTP 403**, `gh api …/commits/<sha>/check-runs` returns `total_count: 0` for
+`1fe1df9e9`, `12ce949df` and `fa835c510`, and the newest run is still
+2026-12-10T20:52Z. The trigger is therefore not the problem: the gate is disabled
+or restricted at repository level (account holds `push`/`triage`, not `admin`).
+
 ## Required repository-admin actions
 
 1. **Settings → Actions → General → Actions permissions**: choose
