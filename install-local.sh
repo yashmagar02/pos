@@ -147,6 +147,9 @@ backup_apply_dir_policy backups backups/daily \
 if grep -q '^SECRET_KEY=CHANGE_THIS' config.env || grep -q '^POSTGRES_PASSWORD=CHANGE_THIS' config.env; then
     fail "config.env still contains placeholder secrets. Delete it and re-run the installer."
 fi
+if ! grep -q '^AGE_PUBLIC_KEY=age1' config.env; then
+    info "WARN: AGE_PUBLIC_KEY is not set in config.env; encrypted backups will refuse to run until it is."
+fi
 
 read_env() { sed -n "s/^$1=//p" config.env | head -1; }
 

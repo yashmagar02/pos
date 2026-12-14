@@ -173,7 +173,7 @@ that ID.
 | `DOCKER_UID`, `DOCKER_GID` | yes | container user ID for file ownership |
 | `PRINT_AGENT_TOKEN` | after setup | from Settings -> Printing |
 | `KITCHEN_PRINTER_HOST`, `RECEIPT_PRINTER_HOST`, `BAR_PRINTER_HOST` | after setup | printer LAN IPs |
-| `AGE_PUBLIC_KEY` | strongly recommended | age public key for encrypted update backups |
+| `AGE_PUBLIC_KEY` | yes (before any update/deploy) | age public key for the encrypted backup set; without it backup creation fails closed |
 
 Never put real secrets in documentation, tickets, or commits. `config.env` and
 `certs/*` are ignored by git.
@@ -238,10 +238,13 @@ Behaviour:
 
 1. Refuses to run with uncommitted changes.
 2. Records the current commit and validates the requested target commit/tag.
-3. Takes a PostgreSQL backup under `backups/` **before** any migration:
-   - encrypted with `age` when `AGE_PUBLIC_KEY` is set and `age` is installed;
-   - otherwise an unencrypted mode-600 dump with a loud warning.
-   - If the backup fails, the update aborts.
+3. Creates one canonical encrypted five-artifact backup set under
+   `backups/daily/` **before** any migration (payload, payload checksum,
+   encrypted config, config checksum, manifest), verifies that exact archive,
+   and records its path in the deploy record. Encryption uses the age public key
+   from `AGE_PUBLIC_KEY` in `config.env` (the private key stays offsite). There
+   is no unencrypted fallback: if no recipient is configured the update aborts
+   before checkout.
 4. Checks out the target commit, rebuilds images.
 5. Starts db/redis, waits for readiness, runs migrations, starts the stack.
 6. Verifies `/api/health`; writes `backups/last-deploy.txt`.

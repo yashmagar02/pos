@@ -51,20 +51,13 @@ fi
 # --- database backup (must succeed) ------------------------------------------
 echo ""
 echo "Creating encrypted database backup..."
-mkdir -p "$BACKUP_DIR"
-# Use shared permission policy: operator-owned, group=backend GID, dirs 2750, artifacts 0640
-source scripts/backup-permissions.sh
 BACKUP_GROUP_GID="$(sed -n 's/^DOCKER_GID=//p' config.env | head -1)"
 export BACKUP_GROUP_GID="${BACKUP_GROUP_GID:-1000}"
-backup_apply_dir_policy "$BACKUP_DIR" "$BACKUP_DIR/daily" \
-    || fail "could not apply backup directory permissions"
-
-# Use the canonical backup-create.sh flow (encrypted, verified, five artifacts)
-DEPLOY_COMPOSE_OPTS="${COMPOSE[*]}" ./scripts/deploy-backup.sh || fail "pre-update backup failed; aborting before any migration"
-
-# Find the backup that was just created (newest daily archive)
-BACKUP_FILE="$(find "$BACKUP_DIR/daily" -maxdepth 1 -name 'pos-backup-*.tar.enc' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | sed 's/^[^ ]* //')"
-[[ -n "$BACKUP_FILE" ]] || fail "backup created but not found; aborting"
+COMPOSE_CFG=("${COMPOSE[@]:2}")
+export DEPLOY_COMPOSE_OPTS="${COMPOSE_CFG[*]}"
+BACKUP_FILE="$(./scripts/update-backup.sh)" \
+    || fail "pre-update backup failed; aborting before any migration"
+[[ -n "$BACKUP_FILE" ]] || fail "no pre-update backup archive was produced; aborting"
 info "Pre-update backup: $BACKUP_FILE"
 
 # --- deploy ------------------------------------------------------------------

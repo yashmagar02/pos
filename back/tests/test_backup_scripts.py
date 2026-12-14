@@ -107,29 +107,28 @@ echo "create" >> "$GUARD_LOG"
 cp "$GUARD_RESULT_SRC" "$out"
 """
 
-DEPLOY_DB_UP_STUB = """#!/usr/bin/env bash
+DEPLOY_DB_STUB = """#!/usr/bin/env bash
 echo "docker $*" >> "$GUARD_LOG"
+[ "${STUB_DAEMON_DOWN:-0}" -eq 0 ] || exit 1
 case "$*" in
-  *"ps -q db"*) echo "dbcontainer"; exit 0 ;;
-  *"ps -a -q db"*) echo "dbcontainer"; exit 0 ;;
-  *"volume ls"*) exit 0 ;;
-esac
-exit 0
-"""
-
-DEPLOY_DB_DOWN_STUB = """#!/usr/bin/env bash
-echo "docker $*" >> "$GUARD_LOG"
-case "$*" in
-  *"ps -q db"*) exit 0 ;;
+  *"config --format json"*)
+    [ "${STUB_CONFIG_FAIL:-0}" -eq 0 ] || exit 1
+    if [ "${STUB_JSON_GARBAGE:-0}" -eq 1 ]; then echo "not-json"; else echo '{"name":"pos"}'; fi
+    exit 0 ;;
+  *"config --quiet"*)
+    [ "${STUB_CONFIG_FAIL:-0}" -eq 0 ] || exit 1
+    exit 0 ;;
+  *"ps -q db"*)
+    [ "${STUB_PS_FAIL:-0}" -eq 0 ] || exit 1
+    if [ "${STUB_RUNNING:-1}" -eq 1 ]; then echo "dbcontainer"; fi
+    exit 0 ;;
   *"ps -a -q db"*)
-    if [ "${STUB_DB_STOPPED:-0}" -eq 1 ]; then
-      echo "dbcontainer"
-    fi
+    [ "${STUB_PSA_FAIL:-0}" -eq 0 ] || exit 1
+    if [ "${STUB_DB_STOPPED:-0}" -eq 1 ]; then echo "dbcontainer"; fi
     exit 0 ;;
   *"volume ls"*)
-    if [ "${STUB_VOLUME_EXISTS:-0}" -eq 1 ]; then
-      echo "pos_pgdata"
-    fi
+    [ "${STUB_VOLUME_FAIL:-0}" -eq 0 ] || exit 1
+    if [ "${STUB_VOLUME_EXISTS:-0}" -eq 1 ]; then echo "pos_pgdata"; fi
     exit 0 ;;
 esac
 exit 0
@@ -354,6 +353,57 @@ def test_create_fails_without_encryption_recipient(workspace) -> None:
     assert result.returncode != 0
     assert "gpg" in result.stderr
     assert _archives(workspace.root) == []
+
+
+def test_create_selects_age_from_the_documented_config_key(workspace) -> None:
+    """Only AGE_PUBLIC_KEY in config.env, no recipient file, auto encryption."""
+    workspace.config.write_text(
+        "SECRET_KEY=test\nAGE_PUBLIC_KEY=age1cfgonly9x2q8v3m4n5p6r7s8t9u0v\n",
+        encoding="utf-8",
+    )
+    (workspace.root / "age-recipient.txt").unlink()
+    env = dict(workspace.env)
+    env.pop("BACKUP_AGE_RECIPIENT_FILE", None)
+    env["BACKUP_ENCRYPTION"] = "auto"
+    result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+    assert result.returncode == 0, result.stderr
+    assert "encrypted: age" in result.stdout
+    assert len(_archives(workspace.root)) == 1
+
+
+def test_create_fails_before_work_without_any_age_recipient(workspace) -> None:
+    workspace.config.write_text("SECRET_KEY=test\n", encoding="utf-8")
+    (workspace.root / "age-recipient.txt").unlink()
+    env = dict(workspace.env)
+    env.pop("BACKUP_AGE_RECIPIENT_FILE", None)
+    env.pop("AGE_PUBLIC_KEY", None)
+    env["BACKUP_ENCRYPTION"] = "auto"
+    result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+    assert result.returncode != 0
+    assert "no encryption available" in result.stderr
+    assert _archives(workspace.root) == []
+
+
+def test_create_rejects_a_malformed_age_recipient(workspace) -> None:
+    workspace.config.write_text(
+        "SECRET_KEY=test\nAGE_PUBLIC_KEY=not-an-age-key\n", encoding="utf-8"
+    )
+    (workspace.root / "age-recipient.txt").unlink()
+    env = dict(workspace.env)
+    env.pop("BACKUP_AGE_RECIPIENT_FILE", None)
+    env["BACKUP_ENCRYPTION"] = "auto"
+    result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+    assert result.returncode != 0
+    assert "malformed age recipient" in result.stderr
+    assert _archives(workspace.root) == []
+
+
+def test_create_never_reads_or_exposes_the_private_identity(workspace) -> None:
+    env = dict(workspace.env)
+    env["BACKUP_AGE_IDENTITY_FILE"] = str(workspace.tmp / "missing-identity.txt")
+    result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+    assert result.returncode == 0, result.stderr
+    assert "AGE-SECRET-KEY-TEST" not in result.stdout + result.stderr
 
 
 def test_create_fails_without_runtime_config(workspace) -> None:
@@ -664,7 +714,7 @@ def _deploy_repo(
 
     bin_dir = tmp_path / "deploy-bin"
     bin_dir.mkdir()
-    _stub(bin_dir / "docker", DEPLOY_DB_UP_STUB if db_up else DEPLOY_DB_DOWN_STUB)
+    _stub(bin_dir / "docker", DEPLOY_DB_STUB)
 
     log = tmp_path / "deploy.log"
     env = dict(os.environ)
@@ -675,6 +725,7 @@ def _deploy_repo(
             "GUARD_LOG": str(log),
             "GUARD_RESULT_SRC": str(result_src),
             "DEPLOY_COMPOSE_OPTS": "--env-file config.env -f docker-compose.yml",
+            "STUB_RUNNING": "1" if db_up else "0",
         }
     )
     return guard, env, log, root
@@ -739,6 +790,149 @@ def test_deploy_refuses_when_data_volume_exists(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert "existing database detected" in result.stderr
     assert "refusing to deploy" in result.stderr
+
+
+def test_deploy_fails_closed_when_docker_daemon_is_unavailable(tmp_path: Path) -> None:
+    guard, env, log, _ = _deploy_repo(tmp_path, db_up=False)
+    env["STUB_DAEMON_DOWN"] = "1"
+    result = _deploy(guard, env, tmp_path)
+    assert result.returncode != 0
+    assert "could not establish the database state" in result.stderr
+    assert "create" not in _read_log(log).splitlines()
+
+
+def test_deploy_fails_closed_when_compose_config_is_invalid(tmp_path: Path) -> None:
+    guard, env, log, _ = _deploy_repo(tmp_path, db_up=False)
+    env["STUB_CONFIG_FAIL"] = "1"
+    result = _deploy(guard, env, tmp_path)
+    assert result.returncode != 0
+    assert "could not establish the database state" in result.stderr
+
+
+def test_deploy_fails_closed_when_ps_query_fails(tmp_path: Path) -> None:
+    guard, env, log, _ = _deploy_repo(tmp_path, db_up=False)
+    env["STUB_PS_FAIL"] = "1"
+    result = _deploy(guard, env, tmp_path)
+    assert result.returncode != 0
+    assert "could not establish the database state" in result.stderr
+
+
+def test_deploy_fails_closed_when_ps_a_query_fails(tmp_path: Path) -> None:
+    guard, env, log, _ = _deploy_repo(tmp_path, db_up=False)
+    env["STUB_PSA_FAIL"] = "1"
+    result = _deploy(guard, env, tmp_path)
+    assert result.returncode != 0
+    assert "could not establish the database state" in result.stderr
+
+
+def test_deploy_fails_closed_when_volume_query_fails(tmp_path: Path) -> None:
+    guard, env, log, _ = _deploy_repo(tmp_path, db_up=False)
+    env["STUB_VOLUME_FAIL"] = "1"
+    result = _deploy(guard, env, tmp_path)
+    assert result.returncode != 0
+    assert "could not establish the database state" in result.stderr
+
+
+def test_deploy_fails_closed_on_ambiguous_compose_output(tmp_path: Path) -> None:
+    guard, env, log, _ = _deploy_repo(tmp_path, db_up=False)
+    env["STUB_JSON_GARBAGE"] = "1"
+    result = _deploy(guard, env, tmp_path)
+    assert result.returncode != 0
+    assert "could not establish the database state" in result.stderr
+
+
+def test_deploy_result_file_reports_the_verified_archive(tmp_path: Path) -> None:
+    guard, env, log, root = _deploy_repo(tmp_path)
+    result_path = tmp_path / "deploy-result.json"
+    result = _run(
+        guard / "scripts" / "deploy-backup.sh",
+        "--result-file",
+        str(result_path),
+        env=env,
+        cwd=tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result_path.read_text(encoding="utf-8"))["archive"] == str(
+        root / "pos-backup-old.tar.enc"
+    )
+    assert any(line.startswith("verify ") for line in _read_log(log).splitlines())
+
+
+# ---------------------------------------------------------------------------
+# M10.1.4 pre-update backup step (scripts/update-backup.sh)
+# ---------------------------------------------------------------------------
+
+UPDATE_BACKUP_STUB = """#!/usr/bin/env bash
+set -eu
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --result-file) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ "${STUB_DEPLOY_EXIT:-0}" -eq 0 ] || exit "${STUB_DEPLOY_EXIT}"
+printf '{"archive":"%s"}\\n' "$STUB_ARCHIVE" > "$out"
+"""
+
+
+def _update_repo(tmp_path: Path, *, legacy: bool = True, fail: bool = False):
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(
+        REPO / "scripts" / "update-backup.sh", repo / "scripts" / "update-backup.sh"
+    )
+    shutil.copy(
+        REPO / "scripts" / "backup-permissions.sh",
+        repo / "scripts" / "backup-permissions.sh",
+    )
+    (repo / "config.env").write_text("DOCKER_GID=1000\n", encoding="utf-8")
+    # Old layout: backups/ exists, backups/daily/ does not.
+    backups = repo / "backups"
+    backups.mkdir()
+    if legacy:
+        (backups / "pos_pre_update_20230101_000000_abc.sql").write_text(
+            "-- plaintext", encoding="utf-8"
+        )
+    archive = backups / "daily" / "pos-backup-h-20240101T000000Z.tar.enc"
+    (repo / "scripts" / "deploy-backup.sh").write_text(
+        UPDATE_BACKUP_STUB, encoding="utf-8"
+    )
+    (repo / "scripts" / "deploy-backup.sh").chmod(0o755)
+    env = dict(os.environ)
+    env.update(
+        {
+            "STUB_ARCHIVE": str(archive),
+            "BACKUP_ROOT": str(backups),
+            "BACKUP_CONFIG_FILE": str(repo / "config.env"),
+        }
+    )
+    if fail:
+        env["STUB_DEPLOY_EXIT"] = "1"
+    return repo, env, archive
+
+
+def test_update_backup_creates_daily_and_reports_the_exact_archive(tmp_path: Path) -> None:
+    repo, env, archive = _update_repo(tmp_path)
+    result = _run(repo / "scripts" / "update-backup.sh", env=env, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert (repo / "backups" / "daily").is_dir()
+    assert result.stdout.strip() == str(archive)
+
+
+def test_update_backup_reports_legacy_plaintext_files(tmp_path: Path) -> None:
+    repo, env, _ = _update_repo(tmp_path)
+    result = _run(repo / "scripts" / "update-backup.sh", env=env, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "legacy plaintext" in result.stderr
+    assert (repo / "backups" / "pos_pre_update_20230101_000000_abc.sql").exists()
+
+
+def test_update_backup_aborts_when_backup_creation_fails(tmp_path: Path) -> None:
+    repo, env, _ = _update_repo(tmp_path, fail=True)
+    result = _run(repo / "scripts" / "update-backup.sh", env=env, cwd=tmp_path)
+    assert result.returncode != 0
+    assert result.stdout.strip() == ""
 
 
 # ---------------------------------------------------------------------------

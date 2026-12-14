@@ -24,9 +24,16 @@
 #   --keep         daily archives to retain (default 14)
 #
 # Env: BACKUP_ROOT, BACKUP_CONFIG_FILE, BACKUP_ENCRYPTION=auto|age|gpg,
-#      BACKUP_AGE_RECIPIENT_FILE, BACKUP_GPG_RECIPIENT,
+#      AGE_PUBLIC_KEY, BACKUP_AGE_RECIPIENT_FILE, BACKUP_GPG_RECIPIENT,
 #      POSTGRES_CONTAINER, BACK_CONTAINER, POSTGRES_USER, POSTGRES_DB,
 #      BACKUP_RETENTION_DAILY.
+#
+# Age recipient precedence (first one that is set wins):
+#   1. BACKUP_AGE_RECIPIENT_FILE (path to a file holding the recipient)
+#   2. AGE_PUBLIC_KEY (environment)
+#   3. AGE_PUBLIC_KEY in the config file (read with sed, never sourced)
+#   4. legacy $BACKUP_ROOT/age-recipient.txt (M10.1.1 layout)
+# The config file is never executed as shell code.
 
 set -euo pipefail
 umask 077
@@ -46,7 +53,7 @@ PG_USER="${POSTGRES_USER:-pos}"
 PG_DB="${POSTGRES_DB:-pos}"
 CONFIG_FILE="${BACKUP_CONFIG_FILE:-$REPO_ROOT/config.env}"
 ENCRYPTION="${BACKUP_ENCRYPTION:-auto}"
-AGE_RECIPIENT_FILE="${BACKUP_AGE_RECIPIENT_FILE:-$BACKUP_ROOT/age-recipient.txt}"
+AGE_RECIPIENT_FILE="${BACKUP_AGE_RECIPIENT_FILE:-}"
 GPG_RECIPIENT="${BACKUP_GPG_RECIPIENT:-}"
 KEEP="${BACKUP_RETENTION_DAILY:-14}"
 RESULT_FILE=""
@@ -75,23 +82,58 @@ for cmd in docker tar sha256sum; do
     command -v "$cmd" >/dev/null 2>&1 || fail "$cmd not found"
 done
 
+[[ -f "$CONFIG_FILE" ]] || fail "runtime config not found: $CONFIG_FILE (set BACKUP_CONFIG_FILE)"
+
 # ---------------------------------------------------------------------------
 # Encryption method: decide up front so a missing key fails before any work.
 # ---------------------------------------------------------------------------
+# Read the recipient without sourcing the config (it holds secrets). Fails on a
+# value that looks like a key but is malformed; returns empty when unset.
+resolve_age_recipient() {
+    local value="" source=""
+    if [[ -n "$AGE_RECIPIENT_FILE" ]]; then
+        [[ -s "$AGE_RECIPIENT_FILE" ]] \
+            || fail "BACKUP_AGE_RECIPIENT_FILE is set but missing/empty: $AGE_RECIPIENT_FILE"
+        value="$(tr -d '[:space:]' < "$AGE_RECIPIENT_FILE")"
+        source="BACKUP_AGE_RECIPIENT_FILE"
+    elif [[ -n "${AGE_PUBLIC_KEY:-}" ]]; then
+        value="$(printf '%s' "$AGE_PUBLIC_KEY" | tr -d '[:space:]')"
+        source="AGE_PUBLIC_KEY env"
+    else
+        value="$(sed -n 's/^AGE_PUBLIC_KEY=//p' "$CONFIG_FILE" | head -1 | tr -d '[:space:]')"
+        if [[ -n "$value" ]]; then
+            source="AGE_PUBLIC_KEY in $CONFIG_FILE"
+        elif [[ -s "$BACKUP_ROOT/age-recipient.txt" ]]; then
+            value="$(tr -d '[:space:]' < "$BACKUP_ROOT/age-recipient.txt")"
+            source="legacy $BACKUP_ROOT/age-recipient.txt"
+        fi
+    fi
+    if [[ -z "$value" ]]; then
+        return 0
+    fi
+    if ! [[ "$value" =~ ^age1[0-9a-z]+$ ]]; then
+        fail "malformed age recipient from $source (expected age1...): refusing to encrypt"
+    fi
+    printf '%s\n' "$value"
+}
+
+AGE_RECIPIENT="$(resolve_age_recipient)"
+
 if [[ "$ENCRYPTION" == "auto" ]]; then
-    if command -v age >/dev/null 2>&1 && [[ -s "$AGE_RECIPIENT_FILE" ]]; then
+    if command -v age >/dev/null 2>&1 && [[ -n "$AGE_RECIPIENT" ]]; then
         ENCRYPTION="age"
     elif command -v gpg >/dev/null 2>&1 && [[ -n "$GPG_RECIPIENT" ]]; then
         ENCRYPTION="gpg"
     else
-        fail "no encryption available: install age and set BACKUP_AGE_RECIPIENT_FILE, or set BACKUP_GPG_RECIPIENT"
+        fail "no encryption available: set AGE_PUBLIC_KEY in the config file (or BACKUP_GPG_RECIPIENT), and install age"
     fi
 fi
 
 case "$ENCRYPTION" in
     age)
         command -v age >/dev/null 2>&1 || fail "BACKUP_ENCRYPTION=age but age is not installed"
-        [[ -s "$AGE_RECIPIENT_FILE" ]] || fail "BACKUP_ENCRYPTION=age but recipient file is missing: $AGE_RECIPIENT_FILE"
+        [[ -n "$AGE_RECIPIENT" ]] \
+            || fail "BACKUP_ENCRYPTION=age but no recipient: set AGE_PUBLIC_KEY in the config file or BACKUP_AGE_RECIPIENT_FILE"
         ;;
     gpg)
         command -v gpg >/dev/null 2>&1 || fail "BACKUP_ENCRYPTION=gpg but gpg is not installed"
@@ -100,12 +142,10 @@ case "$ENCRYPTION" in
     *) fail "BACKUP_ENCRYPTION must be auto, age or gpg (got '$ENCRYPTION')" ;;
 esac
 
-[[ -f "$CONFIG_FILE" ]] || fail "runtime config not found: $CONFIG_FILE (set BACKUP_CONFIG_FILE)"
-
 encrypt_file() {  # encrypt_file <src> <dst>
     local src="$1" dst="$2"
     if [[ "$ENCRYPTION" == "age" ]]; then
-        age --recipient "$(tr -d '[:space:]' < "$AGE_RECIPIENT_FILE")" --output "$dst" "$src"
+        age --recipient "$AGE_RECIPIENT" --output "$dst" "$src"
     else
         gpg --batch --yes --quiet --encrypt --recipient "$GPG_RECIPIENT" --cipher-algo AES256 --output "$dst" "$src"
     fi
