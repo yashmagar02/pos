@@ -395,7 +395,7 @@ class Tenant(SQLModel, table=True):
 class User(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     email: str = Field(unique=True, index=True)
-    hashed_password: str
+    hashed_password: str = Field(exclude=True)  # Never serialized in API responses
     full_name: str | None = None
     token_version: int = Field(default=0)  # Increment to invalidate all tokens
     # DB type is user_role (migrations); SQLAlchemy default would be userrole — bind explicitly.
@@ -1768,6 +1768,12 @@ class OfflineOrderIdempotency(TenantMixin, table=True):
     id: int | None = Field(default=None, primary_key=True)
     idempotency_key: str = Field(max_length=64, index=True)
     order_id: int = Field(foreign_key="order.id", index=True)
+    #: SHA-256 of the canonical request payload (M9.2). NULL on pre-M9.2 rows.
+    payload_fingerprint: str | None = Field(default=None, max_length=64)
+    #: Random per-installation id; metadata only, never an idempotency substitute.
+    device_id: str | None = Field(default=None, max_length=64)
+    #: Device clock at queue time; advisory. Server ``created_at`` is authoritative.
+    client_created_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -2322,6 +2328,8 @@ class OfflineCashOrderCreate(SQLModel):
     # Client clock at queue time (advisory only; server timestamps win).
     client_created_at: datetime | None = None
     payment_intent: str = "cash"  # cash | card
+    #: Random per-installation id (M9.2). Metadata only.
+    device_id: str | None = Field(default=None, max_length=64)
 
 
 class OrderBillingCustomerSet(SQLModel):

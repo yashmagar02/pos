@@ -50,30 +50,15 @@ fi
 
 # --- database backup (must succeed) ------------------------------------------
 echo ""
-echo "Creating database backup..."
-mkdir -p "$BACKUP_DIR"
-chmod 700 "$BACKUP_DIR"
-STAMP="$(date +%F_%H%M%S)"
-AGE_PUBKEY="$(read_env AGE_PUBLIC_KEY)"
-
-if [[ -n "$AGE_PUBKEY" ]] && command -v age >/dev/null 2>&1; then
-    BACKUP_FILE="$BACKUP_DIR/pos_pre_update_${STAMP}_${CURRENT_COMMIT:0:12}.sql.age"
-    if ! "${COMPOSE[@]}" exec -T db pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
-            --no-owner --clean --if-exists | age -r "$AGE_PUBKEY" -o "$BACKUP_FILE"; then
-        rm -f "$BACKUP_FILE"
-        fail "encrypted backup failed; aborting before any migration."
-    fi
-    info "Encrypted backup: $BACKUP_FILE"
-else
-    BACKUP_FILE="$BACKUP_DIR/pos_pre_update_${STAMP}_${CURRENT_COMMIT:0:12}.sql"
-    if ! "${COMPOSE[@]}" exec -T db pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
-            --no-owner --clean --if-exists > "$BACKUP_FILE"; then
-        fail "database backup failed; aborting before any migration."
-    fi
-    chmod 600 "$BACKUP_FILE"
-    echo "  WARNING: AGE_PUBLIC_KEY is not set (or age is missing)."
-    echo "  WARNING: backup is UNENCRYPTED at $BACKUP_FILE - copy it offsite and delete it here."
-fi
+echo "Creating encrypted database backup..."
+BACKUP_GROUP_GID="$(sed -n 's/^DOCKER_GID=//p' config.env | head -1)"
+export BACKUP_GROUP_GID="${BACKUP_GROUP_GID:-1000}"
+COMPOSE_CFG=("${COMPOSE[@]:2}")
+export DEPLOY_COMPOSE_OPTS="${COMPOSE_CFG[*]}"
+BACKUP_FILE="$(./scripts/update-backup.sh)" \
+    || fail "pre-update backup failed; aborting before any migration"
+[[ -n "$BACKUP_FILE" ]] || fail "no pre-update backup archive was produced; aborting"
+info "Pre-update backup: $BACKUP_FILE"
 
 # --- deploy ------------------------------------------------------------------
 echo ""
@@ -113,14 +98,10 @@ recovery_notes() {
         echo "2. No migration was started; the database is unchanged."
     fi
     echo "3. Pre-update backup (kept): $BACKUP_FILE"
-    echo "   If the database must be restored:"
-    echo "   - Encrypted:"
-    echo "       age -d -i /path/to/offsite-age-key.txt $BACKUP_FILE | \\"
-    echo "       ${COMPOSE[*]} exec -T db psql -U $POSTGRES_USER -d $POSTGRES_DB"
-    echo "   - Plain SQL:"
-    echo "       ${COMPOSE[*]} exec -T db psql -U $POSTGRES_USER -d $POSTGRES_DB < $BACKUP_FILE"
-    echo "   Restoring replaces current data. Take a fresh backup first if the"
-    echo "   database changed after this backup."
+    echo "   This is an encrypted five-artifact backup set (payload, payload checksum,"
+    echo "   encrypted config, config checksum, manifest). Restore with the drill"
+    echo "   procedure in scripts/backup-restore-drill.sh using the operator private key."
+    echo "   The backup is under $BACKUP_DIR/daily/ and mounted read-only in the API container."
     echo "4. Keep the offsite private key off this server. The public key in"
     echo "   config.env cannot decrypt backups."
 }

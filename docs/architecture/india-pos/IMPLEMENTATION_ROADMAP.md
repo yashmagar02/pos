@@ -2,11 +2,8 @@
 
 **Status:** Phase 1 planning baseline; M1, M2a, M2b, M3 readiness, M7 discovery,
 M7a and M7b (implementation) delivered. M7b.1 corrections, M8a printing
-software, and M8a.1 print reliability are delivered; M7b runtime acceptance and M8b
-hardware validation are not
-yet executed (see `M7B_ACCEPTANCE_TEST_REPORT.md` and
-`M8A_PRINTING_REPORT.md`).
-**Companion:** `PRODUCT_REQUIREMENTS.md`, `SYSTEM_ARCHITECTURE.md`, `SECURITY_THREAT_MODEL.md`
+software, and M8a.1 print reliability are delivered; **M7b Windows runtime acceptance completed** (see `WINDOWS_ACCEPTANCE_TEST_REPORT.md`), M8b hardware validation pending (see `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md`).
+**Companion:** `PRODUCT_REQUIREMENTS.md`, `SYSTEM_ARCHITECTURE.md`, `SECURITY_THREAT_MODEL.md`, `CROSS_PLATFORM_COMPATIBILITY.md`
 
 ---
 
@@ -57,6 +54,51 @@ Parallel tracks that do not conflict:
 - Track C: M7, M8, M9, M10.
 - Track D: M5, M6.
 - Convergence: M11, then M12.
+
+---
+
+## 3. Milestones
+
+### M7b - LAN deployment runtime acceptance (Windows 11) ✅ **COMPLETED**
+
+| Item | Status | Evidence |
+|------|--------|----------|
+| Clean install from fresh worktree | ✅ | `WINDOWS_ACCEPTANCE_TEST_REPORT.md` |
+| Config/env generation with secrets | ✅ | `pos-local.ps1 install` |
+| PostgreSQL init + 164 migrations (idempotent) | ✅ | `python -m app.migrate` |
+| Redis startup + connectivity | ✅ | `redis-cli ping` |
+| Production backend (no reload) | ✅ | `uvicorn app.main:app` |
+| Frontend availability (nginx + health) | ✅ | `https://pos.local/health` |
+| Owner registration + login | ✅ | `POST /api/register`, `POST /api/token` |
+| Authenticated API routes | ✅ | `/api/users/me`, `/api/ws-token`, etc. |
+| WebSocket (WSS via HAProxy) | ✅ | `wss://haproxy/ws/tenant/1?token=...` |
+| Print agent startup + heartbeat | ✅ | `last_seen_at` updated every 2s |
+| Printer reachability (TCP :9100) | ✅ | Reported in heartbeat (simulated) |
+| TLS cert generation (OpenSSL in container) | ✅ | CA 3650d, leaf 825d, SAN verified |
+| HTTPS access (curl -k + resolve) | ✅ | API + frontend health |
+| Second-device LAN access | ✅ (simulated) | `curl -H Host:pos.local https://<LAN IP>` |
+| Internet-down / LAN-up | ✅ | Stack fully offline |
+| Host reboot recovery | ✅ | `stop` → `start` → all healthy |
+| Backup creation (pg_dump + cp) | ✅ | `backups/pos_backup_<timestamp>.sql` |
+| Backup restoration | ✅ | `psql -f backup.sql` → health OK |
+| Update failure + rollback framework | 📋 Framework ready | Needs failure injection test |
+
+### M8b - Printer hardware validation 📋 **PENDING**
+
+| Item | Status | Evidence |
+|------|--------|----------|
+| 58mm thermal printer | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| 80mm thermal printer | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| Epson TM-T88VII / TM-m30III | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| Receipt printing (EN/HI/MR) | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| Kitchen/bar tickets | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| Devanagari raster (RAQM + Noto) | 📋 | Image build asserts; physical test pending |
+| Paper out / cover open | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| Network interrupt / reconnect | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| Printer restart recovery | 📋 | `PRINTER_HARDWARE_ACCEPTANCE_CHECKLIST.md` |
+| Cash drawer | 📋 | Not implemented (see `PENDING_DECISIONS.md`) |
+
+---
 
 ---
 
@@ -230,23 +272,57 @@ M7 is split into two implementation steps plus a runtime acceptance gate:
 
 ### M9 - Offline resilience and synchronization hardening
 
+Split into four sub-milestones; see `M9_2_GAP_ANALYSIS.md` and `M9_2_IMPLEMENTATION_REPORT.md`.
+
+| Sub-milestone | Scope | State |
+|---------------|-------|-------|
+| M9.0 | Architecture corrections: single WAN detector, capability document contract, IndexedDB authority | Delivered |
+| M9.1 | WAN-independent core: three-state connectivity UX, server-side payment gate for card, crypto and Revolut | Delivered |
+| M9.2 | Browser queue reliability: payload-conflict detection, tenant stamping, cross-tab safety, stale claims, queue dashboard, en/hi/mr | Delivered |
+| M9.2.1 | Hardening and acceptance closure: API response-secret audit + fix, Stripe idempotency review + fix, server-down and storage-loss tests, field acceptance procedure, completion reports | Delivered (automated evidence only; physical acceptance pending) |
+| M9.3 | Payment and external resilience: provider outage handling, queued email/backup, reconciliation report | Pending |
+
 | Field | Content |
 |-------|---------|
 | **Objective** | Make offline behavior explicit, testable, and safe |
-| **Business requirement** | FR-OFF-01 to FR-OFF-05, NFR-AVL-01 |
+| **Business requirement** | FR-OFF-01 to FR-OFF-06, NFR-AVL-01 |
 | **Modules affected** | Connectivity service, capability handling, offline queue, sync endpoint, UI banners, day close |
 | **Architecture** | Separate WAN and server reachability; capability document; queue with device id; visible queue health; server-authoritative time and price (ADR-0004) |
-| **Database impact** | None beyond device id usage |
-| **API impact** | Capability endpoint consumed; sync response detail |
+| **Database impact** | Additive nullable ledger columns `payload_fingerprint`, `device_id`, `client_created_at` (M9.2) |
+| **API impact** | Capability endpoint consumed; sync response detail; `409 idempotency_payload_conflict` |
 | **Frontend impact** | Banners, queue screen, disabled payment methods, failure reporting |
-| **Security impact** | Queue tamper resistance, token expiry handling |
+| **Security impact** | Queue tamper resistance, token expiry handling, tenant stamping |
 | **Dependencies** | M7 |
-| **Tests** | OF-01 to OF-12 from `OFFLINE_ARCHITECTURE.md` |
+| **Tests** | OF-01 to OF-16 from `OFFLINE_ARCHITECTURE.md`; automated: `test_wan_payment_gating.py`, `test_offline_cash_order.py`, `test-offline-queue.mjs`, `test-offline-queue-server-down.mjs`, `test-offline-queue-storage-loss.mjs`; security: `test_api_response_secrets.py`; idempotency: `test_payment_idempotency.py` |
 | **Acceptance criteria** | WAN-blocked shift completes with no lost sale and no attempted provider call; queue syncs exactly once |
-| **Definition of done** | Merged; chaos test recorded; runbook updated |
+| **Definition of done** | Merged; chaos test recorded; runbook updated. **Not yet met:** physical WAN-isolation run and printer/tablet acceptance are outstanding (M9-ACC-01, HW-01, HW-02, XP-03) |
 | **Complexity** | L |
 
 ### M10 - Backup, restore, and offline updates
+
+**Plan:** `M10_BACKUP_DR.md` (implementation plan; backup creation, verification,
+daily retention, honest capability status and the demo-reset guard implemented in
+M10.1.1 — see `M10_1_1_COMPLETION_REPORT.md`; complete-set integrity, Linux access
+policy, canonical deploy/update backups and recorded-commit drill in
+M10.1.2–M10.1.4 — see those completion reports; the local restore drill
+implemented in M10.4a — see `M10_RESTORE_RUNBOOK.md` and `M10_DRILL_REPORT.md`).
+**Today's state:** `GET /system/capabilities` reports the real state
+(`available` only when the complete five-artifact set verifies; missing or
+corrupt artifacts report `failed`), create/verify scripts and a 14-day
+verified-set retention exist, deploy and update paths create the same canonical
+encrypted set and fail closed on unknown Docker state or a missing age recipient,
+there is no plaintext SQL fallback, Linux `2750`/`0640` access is enforced for the
+backend UID, and one isolated restore drill has passed locally (normal + full
+verify, recorded-commit backend, separate PostgreSQL 18 restore, exact counts,
+sequences, closed-day financial match, uploads over HTTP, reconciled timings).
+Still open: scheduled backups and weekly/monthly promotion (M10.2b/c — unit
+templates exist but nothing is enabled; promotion is designed only), offsite
+queue (M10.3), and the clean-host drill (M10.4b). **M10.2a (2026-12-14):** a
+disk-space preflight (`scripts/backup-preflight.sh`) now runs in the canonical
+create path before the lock, dump and staging, and fails closed on unknown
+capacity, permissions or filesystem — see `M10_2A_COMPLETION_REPORT.md`.
+Production stays blocked until M10.4b and the automated regression gates are
+demonstrated.
 
 | Field | Content |
 |-------|---------|

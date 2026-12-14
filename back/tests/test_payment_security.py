@@ -178,6 +178,7 @@ class TestPaymentSecurity(PgClientTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "paid")
 
+    @patch("app.wan_probe.wan_reachable", new=lambda: True)
     @patch("stripe.PaymentIntent.create")
     def test_create_payment_intent_body_contract(self, mock_create):
         """Success body still exposes client_secret, payment_intent_id, amount (#425)."""
@@ -226,6 +227,7 @@ class TestPaymentSecurity(PgClientTestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("not enabled", response.json()["detail"].lower())
 
+    @patch("app.wan_probe.wan_reachable", new=lambda: True)
     @patch("stripe.PaymentIntent.create")
     def test_create_crypto_payment_intent_uses_crypto_pm_types(self, mock_create):
         """method=crypto creates PaymentIntent with payment_method_types=crypto (#439)."""
@@ -317,6 +319,7 @@ class TestPaymentSecurity(PgClientTestCase):
         )
         self.assertEqual(response.status_code, 422)
 
+    @patch("app.wan_probe.wan_reachable", new=lambda: True)
     @patch("stripe.PaymentIntent.create")
     def test_guest_payment_intent_amount_matches_server_quantity(self, mock_create):
         """PaymentIntent amount must follow server-side line quantities (#440)."""

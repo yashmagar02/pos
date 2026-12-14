@@ -58,6 +58,9 @@ haproxy/certs/*.key
 certs/*.pem
 certs/*.crt
 certs/*.key
+# Generated OpenSSL SAN config (Windows installer) and CA serial files.
+certs/*.cnf
+certs/*.srl
 
 # Revolut sandbox certificates and private key (never commit)
 revolut-certs/

@@ -1,7 +1,9 @@
 # India POS - Deployment Architecture
 
-**Status:** Phase 1 design baseline. No compose file, HAProxy config, or production setting changed.
-**Companion:** `SYSTEM_ARCHITECTURE.md`, `OFFLINE_ARCHITECTURE.md`, `SECURITY_THREAT_MODEL.md`, `adr/ADR-0006-local-lan-topology.md`
+**Status:** Phase 1 design baseline. Windows 11 runtime acceptance completed (see
+`WINDOWS_ACCEPTANCE_TEST_REPORT.md`). Linux CI validates container compatibility.
+macOS and physical hardware not yet verified.
+**Companion:** `SYSTEM_ARCHITECTURE.md`, `OFFLINE_ARCHITECTURE.md`, `SECURITY_THREAT_MODEL.md`, `adr/ADR-0006-local-lan-topology.md`, `CROSS_PLATFORM_COMPATIBILITY.md`
 
 ---
 
@@ -17,36 +19,39 @@ Model A is the reference. A feature that only works in Model B is a defect for t
 
 ---
 
-## 2. Current stack (verified)
+## 2. Current stack (verified on Windows 11 + Linux CI)
 
 | Service | Image or build | Role | Ports |
 |---------|----------------|------|-------|
-| `db` | PostgreSQL 18 Alpine | System of record | 5432 internal, 5433 host in dev |
-| `redis` | Redis | Rate limiting, cache, pub/sub | 6379 |
+| `db` | PostgreSQL 18 Alpine | System of record | 5432 internal (not published) |
+| `redis` | Redis 7 Alpine | Rate limiting, cache, pub/sub | 6379 internal (not published) |
 | `back` | `pos-back:latest` | FastAPI application | 8020 internal |
-| `front` | Angular build | Static assets plus dev server in dev | 4200 internal |
-| `ws-bridge` | Built from `back` | WebSocket fan-out | 8021 |
-| `haproxy` | HAProxy | Edge routing and TLS | 4202 dev, 80 and 443 prod |
+| `front` | `pos-front:latest` (Angular build + nginx) | Static assets | 80 internal |
+| `ws-bridge` | `pos-ws-bridge:latest` (built from `back`) | WebSocket fan-out | 8021 internal |
+| `haproxy` | `haproxy:2.8-alpine` | Edge routing, TLS termination | 80/443 published (host) |
+| `print-agent` | `pos-print-agent:latest` (Python + Pillow/raqm) | LAN thermal printing | Internal only (reaches printers on :9100) |
 
-Routing in `haproxy/haproxy.cfg`:
+Routing in `haproxy/haproxy.local.cfg` (local LAN overlay):
 
-- `/ws` to `pos-ws-bridge:8021`
-- `/api` to `pos-back:8020` with the `/api` prefix stripped
-- everything else to the frontend
+- `/ws` → `pos-ws-bridge:8021` (prefix stripped)
+- `/api` → `pos-back:8020` (prefix stripped)
+- `*` → `pos-front:80`
 
-Production overlay adds `PRODUCTION=true` for secure cookies and secret validation, and uses `haproxy.prod.cfg` with certificates.
+Production overlay uses `haproxy.prod.cfg` with Let's Encrypt certificates.
 
 ### 2.1 Gaps for Model A
 
 | Gap | Impact | Required change |
 |-----|--------|-----------------|
-| HAProxy dev config has no TLS | Credentials and session cookies in clear on LAN | Local TLS profile with a generated CA |
-| Print agent assumes outbound HTTPS to a cloud backend | Printing depends on WAN in the current design | Server-side direct LAN delivery plus agent local mode |
+| Print agent assumes outbound HTTPS to cloud backend | Printing depends on WAN in the current design | Server-side direct LAN delivery plus agent local mode |
 | No local first-run wizard | Owner cannot install without vendor | Bootstrap service and wizard |
 | No offline update path | Cannot patch without Internet | Signed offline update bundle |
 | No scheduled encrypted backup | Data loss risk | Backup service and restore drill |
 | No LAN device inventory | Cannot tell which terminals are authorized | `device_registration` and optional certificate pinning |
 | Health check does not cover DB, Redis, disk, clock | Silent degradation | Extended local diagnostics |
+| Docker Desktop on Windows is a user app, not a service | POS does not auto-start after host reboot | Document "Start Docker Desktop on sign-in" + Windows auto-login |
+
+> **Note:** HAProxy TLS is now solved for local LAN - the Windows installer generates a local CA + leaf certificate with OpenSSL inside the backend container (SAN covers `pos.local`, LAN IP, `localhost`). The Linux installer uses `mkcert`. Both produce `certs/pos.local-bundle.pem` for HAProxy.
 
 ---
 

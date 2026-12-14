@@ -1,0 +1,15 @@
+[Unit]
+Description=POS daily backup schedule (M10.2b, opt-in; awaiting M10-01)
+
+[Timer]
+# Provisional 02:30 host-local slot, matching the existing nightly demo-reset
+# window. The final time must match the RPO the customer approves as M10-01.
+OnCalendar=*-*-* 02:30:00
+# Spread load and disk churn off the exact minute.
+RandomizedDelaySec=600
+# Catch up once after downtime instead of silently skipping a day.
+Persistent=true
+Unit=pos-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -42,6 +42,7 @@ from sqlalchemy.exc import (
 from sqlmodel import Session, select
 
 from . import models, security
+from . import wan_probe
 from . import otp_recovery
 from .db import (
     check_db_connection,
@@ -1144,6 +1145,170 @@ def health_db(session: Session = Depends(get_session)) -> dict:
         return {"status": "ok", "database": "connected", "schema_version": db_version}
     except Exception as e:
         raise HTTPException(status_code=503, detail=f"Database error: {e}")
+
+
+def _local_backup_status(root: str | None = None) -> str:
+    """
+    Report the real state of the backup directory visible to this container.
+
+    - "unconfigured": no daily directory, or no archives
+    - "failed":       latest archive is not a complete verified backup set
+    - "stale":        latest verified set is older than 48 hours
+    - "available":    latest complete verified set is recent
+
+    The complete-set rule (payload, payload checksum, encrypted config, config
+    checksum, manifest) lives in app.backup_set and is shared with pruning and
+    backup-verify.sh. Files are hashed in 1 MiB chunks and the result is
+    memoised per size+mtime of all five artifacts, so repeated capability calls
+    do not rehash a multi-gigabyte archive.
+    """
+    import os
+    import time
+    from datetime import datetime, timezone
+    from pathlib import Path
+
+    from app.backup_set import file_signature, verify_set
+
+    backup_root = Path(root) if root is not None else Path(os.getenv("BACKUP_ROOT", "/backups"))
+    daily_dir = backup_root / "daily"
+    if not daily_dir.is_dir():
+        return "unconfigured"
+
+    try:
+        archives = sorted(
+            daily_dir.glob("pos-backup-*.tar.enc"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return "failed"
+    if not archives:
+        return "unconfigured"
+
+    latest = archives[0]
+    try:
+        cache_key = (str(latest), file_signature(latest))
+    except OSError:
+        return "failed"
+
+    cached = getattr(_local_backup_status, "_cache", None)
+    if cached and cached[0] == cache_key:
+        return cached[1]
+
+    result = verify_set(latest)
+    if not result.complete:
+        status = "failed"
+    else:
+        age_seconds = None
+        if result.created_at:
+            try:
+                stamp = datetime.fromisoformat(result.created_at.replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                age_seconds = time.time() - stamp.timestamp()
+            except ValueError:
+                age_seconds = None
+        if age_seconds is None:
+            age_seconds = time.time() - latest.stat().st_mtime
+        status = "stale" if age_seconds > 48 * 3600 else "available"
+
+    _local_backup_status._cache = (cache_key, status)
+    return status
+
+
+@app.get("/system/capabilities")
+def get_system_capabilities(
+    session: Session = Depends(get_session),
+    current_user: Annotated[models.User | None, Depends(security.get_current_user_optional)] = None,
+) -> dict:
+    """
+    Return system capability document for offline Tier detection.
+    Used by frontend to determine WAN status and available integrations.
+    Cached for 30s to avoid excessive external probes.
+    """
+    import time
+    from app.settings import settings
+
+    now = time.time()
+    cache_key = "_capabilities_cache"
+    cache_ttl = 30  # seconds
+
+    # Check in-memory cache
+    cached = getattr(get_system_capabilities, cache_key, None)
+    if cached and (now - cached["timestamp"] < cache_ttl):
+        return cached["data"]
+
+    # Probe WAN reachability via the shared allowlisted detector (bounded timeout).
+    wan_last_checked = now
+    wan_status = "reachable" if wan_probe.wan_reachable() else "unreachable"
+
+    # Check provider configurations (use getattr for optional settings)
+    providers = {}
+    # Stripe
+    stripe_secret_key = getattr(settings, "stripe_secret_key", None)
+    if stripe_secret_key:
+        providers["stripe"] = "configured" if wan_status == "reachable" else "unavailable"
+    else:
+        providers["stripe"] = "not_configured"
+
+    # Razorpay
+    razorpay_key_id = getattr(settings, "razorpay_key_id", None)
+    razorpay_key_secret = getattr(settings, "razorpay_key_secret", None)
+    if razorpay_key_id and razorpay_key_secret:
+        providers["razorpay"] = "configured" if wan_status == "reachable" else "unavailable"
+    else:
+        providers["razorpay"] = "not_configured"
+
+    # Revolut
+    revolut_client_id = getattr(settings, "revolut_client_id", None)
+    revolut_client_secret = getattr(settings, "revolut_client_secret", None)
+    if revolut_client_id and revolut_client_secret:
+        providers["revolut"] = "configured" if wan_status == "reachable" else "unavailable"
+    else:
+        providers["revolut"] = "not_configured"
+
+    # SMTP
+    smtp_host = getattr(settings, "smtp_host", None)
+    smtp_port = getattr(settings, "smtp_port", None)
+    smtp_user = getattr(settings, "smtp_user", None)
+    smtp_password = getattr(settings, "smtp_password", None)
+    if smtp_host and smtp_port and smtp_user and smtp_password:
+        providers["smtp"] = "configured" if wan_status == "reachable" else "unavailable"
+    else:
+        providers["smtp"] = "not_configured"
+
+    # Remote backup (object storage)
+    backup_s3_endpoint = getattr(settings, "backup_s3_endpoint", None)
+    backup_s3_access_key = getattr(settings, "backup_s3_access_key", None)
+    backup_s3_secret_key = getattr(settings, "backup_s3_secret_key", None)
+    if backup_s3_endpoint and backup_s3_access_key and backup_s3_secret_key:
+        providers["remote_backup"] = "configured" if wan_status == "reachable" else "unavailable"
+    else:
+        providers["remote_backup"] = "not_configured"
+
+    # Local backup capability - only "available" if a verified backup exists
+    providers["local_backup"] = _local_backup_status()
+
+    # Determine offline tier
+    if wan_status == "reachable":
+        offline_tier = "T0"  # Full function
+    else:
+        offline_tier = "T1"  # LAN degraded - core operations work, WAN services blocked
+
+    data = {
+        "local_server": "available",
+        "wan": {
+            "status": wan_status,
+            "last_checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wan_last_checked)),
+        },
+        "integrations": providers,
+        "offline_tier": offline_tier,
+        "server_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+    }
+
+    # Cache the result
+    setattr(get_system_capabilities, cache_key, {"timestamp": now, "data": data})
+    return data
 
 
 # ============ PUBLIC TENANTS (no auth) ============
@@ -5097,6 +5262,32 @@ def _attach_platform_readiness_to_tenant_dict(
     tenant_dict["tse_live_platform_ready"] = bool(tse_svc.live_mode_allowed())
 
 
+def _mask_tenant_secrets(tenant: models.Tenant, tenant_dict: dict) -> dict:
+    """Mask every tenant integration secret in a response payload.
+
+    Any endpoint that returns a dumped ``Tenant`` must go through this: the model
+    carries Stripe/Revolut/AEAT/TSE secrets and the staff clock-in QR token.
+    """
+    for name in (
+        "stripe_secret_key",
+        "revolut_merchant_secret",
+        "fiscal_aeat_api_secret",
+        "tse_api_secret",
+    ):
+        value = tenant_dict.get(name)
+        if value:
+            tenant_dict[name] = f"{value[:7]}...{value[-4:]}" if len(value) > 11 else "***"
+    if tenant_dict.get("smtp_password"):
+        tenant_dict["smtp_password"] = "********"
+    tenant_dict.pop("clock_qr_token_hash", None)
+    tenant_dict.pop("clock_qr_token_encrypted", None)
+    tenant_dict["clock_qr_active"] = bool(tenant.clock_qr_token_hash)
+    tenant_dict["clock_qr_downloadable"] = bool(
+        tenant.clock_qr_token_hash and (tenant.clock_qr_token_encrypted or "").strip()
+    )
+    return tenant_dict
+
+
 @app.get("/tenant/settings")
 @limiter.limit(
     f"{getattr(settings, 'rate_limit_admin_per_minute', 30)}/minute",
@@ -5131,31 +5322,7 @@ def get_tenant_settings(
     tenant_dict["logo_size_bytes"] = logo_size
     tenant_dict["logo_size_formatted"] = format_file_size(logo_size)
 
-    # Don't expose full secret key - only show last 4 characters for verification
-    if tenant_dict.get("stripe_secret_key"):
-        secret_key = tenant_dict["stripe_secret_key"]
-        tenant_dict["stripe_secret_key"] = (
-            f"{secret_key[:7]}...{secret_key[-4:]}" if len(secret_key) > 11 else "***"
-        )
-    if tenant_dict.get("revolut_merchant_secret"):
-        sk = tenant_dict["revolut_merchant_secret"]
-        tenant_dict["revolut_merchant_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    if tenant_dict.get("fiscal_aeat_api_secret"):
-        sk = tenant_dict["fiscal_aeat_api_secret"]
-        tenant_dict["fiscal_aeat_api_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    if tenant_dict.get("tse_api_secret"):
-        sk = tenant_dict["tse_api_secret"]
-        tenant_dict["tse_api_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-
-    # Don't expose SMTP password; indicate if configured
-    if tenant_dict.get("smtp_password"):
-        tenant_dict["smtp_password"] = "********"
+    _mask_tenant_secrets(tenant, tenant_dict)
 
     apply_tenant_currency_api_dict(tenant_dict)
     tenant_dict["ui_modules"] = resolve_tenant_ui_modules(tenant.ui_modules)
@@ -5165,13 +5332,6 @@ def get_tenant_settings(
     tenant_dict["staff_home_mode"] = tenant_staff_home_mode(tenant)
     tenant_dict["waiter_floor_recent_orders_limit"] = tenant_waiter_floor_recent_orders_limit(
         tenant
-    )
-
-    tenant_dict.pop("clock_qr_token_hash", None)
-    tenant_dict.pop("clock_qr_token_encrypted", None)
-    tenant_dict["clock_qr_active"] = bool(tenant.clock_qr_token_hash)
-    tenant_dict["clock_qr_downloadable"] = bool(
-        tenant.clock_qr_token_hash and (tenant.clock_qr_token_encrypted or "").strip()
     )
 
     _attach_platform_readiness_to_tenant_dict(tenant_dict, tenant)
@@ -5985,31 +6145,7 @@ def update_tenant_settings(
     tenant_dict["logo_size_bytes"] = logo_size
     tenant_dict["logo_size_formatted"] = format_file_size(logo_size)
 
-    # Don't expose full secret key - only show last 4 characters for verification
-    if tenant_dict.get("stripe_secret_key"):
-        secret_key = tenant_dict["stripe_secret_key"]
-        tenant_dict["stripe_secret_key"] = (
-            f"{secret_key[:7]}...{secret_key[-4:]}" if len(secret_key) > 11 else "***"
-        )
-    if tenant_dict.get("revolut_merchant_secret"):
-        sk = tenant_dict["revolut_merchant_secret"]
-        tenant_dict["revolut_merchant_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    if tenant_dict.get("fiscal_aeat_api_secret"):
-        sk = tenant_dict["fiscal_aeat_api_secret"]
-        tenant_dict["fiscal_aeat_api_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    if tenant_dict.get("tse_api_secret"):
-        sk = tenant_dict["tse_api_secret"]
-        tenant_dict["tse_api_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-
-    # Don't expose SMTP password; indicate if configured
-    if tenant_dict.get("smtp_password"):
-        tenant_dict["smtp_password"] = "********"
+    _mask_tenant_secrets(tenant, tenant_dict)
 
     apply_tenant_currency_api_dict(tenant_dict)
     tenant_dict["ui_modules"] = resolve_tenant_ui_modules(tenant.ui_modules)
@@ -6019,13 +6155,6 @@ def update_tenant_settings(
     tenant_dict["staff_home_mode"] = tenant_staff_home_mode(tenant)
     tenant_dict["waiter_floor_recent_orders_limit"] = tenant_waiter_floor_recent_orders_limit(
         tenant
-    )
-
-    tenant_dict.pop("clock_qr_token_hash", None)
-    tenant_dict.pop("clock_qr_token_encrypted", None)
-    tenant_dict["clock_qr_active"] = bool(tenant.clock_qr_token_hash)
-    tenant_dict["clock_qr_downloadable"] = bool(
-        tenant.clock_qr_token_hash and (tenant.clock_qr_token_encrypted or "").strip()
     )
 
     _attach_platform_readiness_to_tenant_dict(tenant_dict, tenant)
@@ -6943,20 +7072,7 @@ async def upload_tenant_logo(
     tenant_dict["logo_size_bytes"] = logo_size
     tenant_dict["logo_size_formatted"] = format_file_size(logo_size)
 
-    # Don't expose full secret key - only show last 4 characters for verification
-    if tenant_dict.get("stripe_secret_key"):
-        secret_key = tenant_dict["stripe_secret_key"]
-        tenant_dict["stripe_secret_key"] = (
-            f"{secret_key[:7]}...{secret_key[-4:]}" if len(secret_key) > 11 else "***"
-        )
-    if tenant_dict.get("revolut_merchant_secret"):
-        sk = tenant_dict["revolut_merchant_secret"]
-        tenant_dict["revolut_merchant_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    # Don't expose SMTP password; indicate if configured
-    if tenant_dict.get("smtp_password"):
-        tenant_dict["smtp_password"] = "********"
+    _mask_tenant_secrets(tenant, tenant_dict)
 
     return tenant_dict
 
@@ -6994,18 +7110,7 @@ def delete_tenant_logo(
     tenant_dict["logo_size_bytes"] = None
     tenant_dict["logo_size_formatted"] = format_file_size(None)
 
-    if tenant_dict.get("stripe_secret_key"):
-        secret_key = tenant_dict["stripe_secret_key"]
-        tenant_dict["stripe_secret_key"] = (
-            f"{secret_key[:7]}...{secret_key[-4:]}" if len(secret_key) > 11 else "***"
-        )
-    if tenant_dict.get("revolut_merchant_secret"):
-        sk = tenant_dict["revolut_merchant_secret"]
-        tenant_dict["revolut_merchant_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    if tenant_dict.get("smtp_password"):
-        tenant_dict["smtp_password"] = "********"
+    _mask_tenant_secrets(tenant, tenant_dict)
     return JSONResponse(content=tenant_dict)
 
 
@@ -7067,18 +7172,8 @@ async def upload_tenant_header_background(
 
     tenant_dict = tenant.model_dump(mode="json", exclude={"users"})
     tenant_dict["id"] = tenant.id
-    if tenant_dict.get("stripe_secret_key"):
-        secret_key = tenant_dict["stripe_secret_key"]
-        tenant_dict["stripe_secret_key"] = (
-            f"{secret_key[:7]}...{secret_key[-4:]}" if len(secret_key) > 11 else "***"
-        )
-    if tenant_dict.get("revolut_merchant_secret"):
-        sk = tenant_dict["revolut_merchant_secret"]
-        tenant_dict["revolut_merchant_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    if tenant_dict.get("smtp_password"):
-        tenant_dict["smtp_password"] = "********"
+
+    _mask_tenant_secrets(tenant, tenant_dict)
     return JSONResponse(content=tenant_dict)
 
 
@@ -7112,18 +7207,8 @@ def delete_tenant_header_background(
 
     tenant_dict = tenant.model_dump(mode="json", exclude={"users"})
     tenant_dict["id"] = tenant.id
-    if tenant_dict.get("stripe_secret_key"):
-        secret_key = tenant_dict["stripe_secret_key"]
-        tenant_dict["stripe_secret_key"] = (
-            f"{secret_key[:7]}...{secret_key[-4:]}" if len(secret_key) > 11 else "***"
-        )
-    if tenant_dict.get("revolut_merchant_secret"):
-        sk = tenant_dict["revolut_merchant_secret"]
-        tenant_dict["revolut_merchant_secret"] = (
-            f"{sk[:7]}...{sk[-4:]}" if len(sk) > 11 else "***"
-        )
-    if tenant_dict.get("smtp_password"):
-        tenant_dict["smtp_password"] = "********"
+
+    _mask_tenant_secrets(tenant, tenant_dict)
     return JSONResponse(content=tenant_dict)
 
 
@@ -16457,6 +16542,8 @@ def create_offline_cash_order_endpoint(
         notes=body.notes,
         customer_name=body.customer_name,
         payment_intent=body.payment_intent or "cash",
+        device_id=body.device_id,
+        client_created_at=body.client_created_at,
     )
     if not order:
         detail = outcome.get("detail", "create_failed")
@@ -16478,6 +16565,15 @@ def create_offline_cash_order_endpoint(
             raise HTTPException(status_code=400, detail="Order must have at least one item")
         if str(detail).startswith("product_not_found"):
             raise HTTPException(status_code=400, detail=f"Product not found: {detail.split(':', 1)[-1]}")
+        if detail == "idempotency_payload_conflict":
+            # Same key, different sale. Never silently accept: staff must resolve it.
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This queued sale reuses an idempotency key with different contents. "
+                    f"Order {outcome.get('order_id')} was already recorded for that key."
+                ),
+            )
         if detail == "idempotency_orphan":
             raise HTTPException(status_code=409, detail="Idempotency key refers to a missing order")
         raise HTTPException(status_code=400, detail=str(detail))
@@ -19519,6 +19615,18 @@ def _revolut_retrieve_order(secret: str, revolut_order_id: str) -> dict:
     return resp.json()
 
 
+def _split_attempt_ref(line_ids: list[int] | None) -> str:
+    """Short stable reference for the selected line set of a split attempt.
+
+    Two guests splitting the same amount need different Stripe idempotency keys;
+    a retry of one guest's attempt must keep its key.
+    """
+    if not line_ids:
+        return "all"
+    joined = ",".join(str(i) for i in sorted(line_ids))
+    return hashlib.sha256(joined.encode()).hexdigest()[:12]
+
+
 # ============ PAYMENTS (Public - for customer checkout) ============
 
 
@@ -19637,6 +19745,14 @@ def create_payment_intent(
             _get_stripe_currency_code(currency_symbol) or settings.stripe_currency
         ).lower()
 
+    # WAN gate: every server-side Stripe call needs the Internet. This covers both
+    # card and crypto — Stripe.js only confirms client-side, the intent is created here.
+    if not wan_probe.wan_reachable():
+        raise HTTPException(
+            status_code=503,
+            detail="Online payments unavailable: Internet connection is down. Please use cash, card at table, or call a waiter.",
+        )
+
     try:
         # Use tenant-specific Stripe key
         metadata = {
@@ -19655,12 +19771,24 @@ def create_payment_intent(
             metadata["table_id"] = str(table.id)
         else:
             metadata["order_channel"] = models.OrderChannel.satisfecho_delivery.value
+
         create_kwargs: dict[str, Any] = {
             "amount": charge_cents,
             "currency": stripe_currency,
             "api_key": stripe_secret_key,
             "metadata": metadata,
             "description": f"Order #{order.id} at {tenant.name} - {display_name}",
+            # Stripe dedupes retries of the same attempt for 24h (double click, client
+            # retry, timeout) so it never creates a second intent. A *different*
+            # attempt on the same order needs a different key: the recorded leg count
+            # changes only when a payment is actually recorded, and the line-set hash
+            # separates two guests splitting the same amount concurrently.
+            "idempotency_key": (
+                f"pi-{order.id}-{charge_cents}-{split_meta}"
+                f"-{len(order_pay_svc.list_active_payments(session, order.id))}"
+                f"-{_split_attempt_ref(line_ids)}"
+                f"-{'crypto' if is_crypto else 'card'}"
+            ),
         }
         if is_crypto:
             create_kwargs["payment_method_types"] = ["crypto"]
@@ -19944,6 +20072,13 @@ def create_revolut_order(
                 f"?order_id={order_id}&public_order_token={tok}"
             )
             cancel_url = f"{base}/delivery/{order.tenant_id}"
+
+    # WAN gate: creating a Revolut order is an external API call.
+    if not wan_probe.wan_reachable():
+        raise HTTPException(
+            status_code=503,
+            detail="Online payments unavailable: Internet connection is down. Please use cash, card at table, or call a waiter.",
+        )
 
     try:
         rev_order = _revolut_create_order(
