@@ -199,7 +199,7 @@ the real work use one location. Static tests assert the ordering and both caller
   `du -sB1` extracted cost, entry count, inode preflight, `--stage-check` mode,
   new output lines), `scripts/backup-create.sh` (`run_preflight()` helper, stage
   check before the payload tar, header docs),
-  `back/tests/test_backup_scripts.py` (disk-usage peak sampling, 9 new tests),
+  `back/tests/test_backup_scripts.py` (disk-usage peak sampling, 10 new tests),
   and the M10 docs listed above.
 
 ## 5. Tests
@@ -211,14 +211,15 @@ docker run --rm -e POS_REPO_ROOT=/repo -v "$PWD:/repo:ro" -w /repo/back \
   pos-back:latest python -m pytest tests/test_backup_status.py tests/test_backup_scripts.py -q
 ```
 
-**103 passed, 3 skipped** (67.24 s in the final M10.2a.2 run). M10.2a.1 was
+**104 passed, 3 skipped** (73.21 s in the final M10.2a.2 run). M10.2a.1 was
 94 passed / 3 skipped, M10.2a 84 / 3. The 3 skips are the git-worktree tests (no
 `git` in the container) and were already skipped. No existing test was weakened.
 
-New tests (9) for M10.2a.2:
+New tests (10) for M10.2a.2:
 
 | Test | What it proves |
 |------|----------------|
+| `test_preflight_help_prints_the_whole_header` | `--help` prints the whole documented model and env block (a blank comment line had truncated it) |
 | `test_preflight_counts_archive_overhead_for_many_tiny_files` | 2,000 one-byte files: printed estimate uses the measured tar stream, and tar is more than `du -sb` + 2,000 × 512 B; the a.1 formula is strictly smaller |
 | `test_preflight_reports_the_entry_count_it_checked_for_inodes` | Nested, empty and empty-directory entries are counted and reported; tar exceeds the sum of file sizes |
 | `test_preflight_estimate_covers_a_many_tiny_files_peak` | 1,500 tiny files + dump: real staging peak ≤ estimate, and the published set still verifies |
