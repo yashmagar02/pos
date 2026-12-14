@@ -2,7 +2,8 @@
 
 **Date:** 2026-12-14 (IST)
 **Branch:** `india-pos-development`
-**Head at time of report:** `6f5180052e867265a262ffaac6999bb31d9ece37`
+**Head at time of first publication:** `3c099eead94bae9aaddc81238ad95e6fbb095bfd`
+**Corrective patch:** the commit that adds §8 (see §1)
 **Freeze:** 2026-12-16
 **Scope:** M10.1.x backup/restore hardening, M10 documentation reconciliation
 and an honest readiness statement. **M10.2, M10.3 and M10.4b are out of scope**
@@ -21,10 +22,11 @@ report is *CI validated*, and nothing here is a production sign-off.
 | `c402aa0d4` | M10.1.2: complete backup-set integrity and Linux access hardening | shared five-artifact verifier, complete-set retention, `2750`/`0640` policy, encrypted pre-deploy backup, recorded-commit drill, timing reconciliation |
 | `062028e06` | M10.1.3: harden backup paths and Linux access | `update-local.sh` canonical path, stopped-container/volume detection, Linux UID acceptance test |
 | `be118221d` | M10.1.4: harden backup recipient, docker state and update path | age recipient contract, explicit Docker state model, `--result-file`, `scripts/update-backup.sh`, legacy SQL reporting |
-| `6f5180052` | docs: reconcile M10 implementation and acceptance status | this report, the three completion reports, DR/runbook/roadmap/decisions, CI recovery checklist |
+| `6f5180052` | docs: reconcile M10 implementation and acceptance status | the three completion reports, DR/runbook/roadmap/decisions, CI recovery checklist, first version of this report |
+| *this commit* | fix: harden the update-backup contract and preflight the age recipient | stdout/stderr contract of `scripts/update-backup.sh`, real-age recipient preflight, 4 regression tests, this report |
 
-All four are pushed; local `HEAD` equals `origin/india-pos-development`. No
-history was rewritten, no published commit amended.
+All of them are pushed on `india-pos-development`. No history was rewritten and
+no published commit amended.
 
 ---
 
@@ -40,14 +42,17 @@ history was rewritten, no published commit amended.
    same canonical encrypted set. If the database state is not positively
    `RUNNING` (or positively `ABSENT` for a virgin install), the deploy aborts.
 4. **Encryption cannot silently disappear.** `AGE_PUBLIC_KEY` in `config.env` is
-   the documented recipient and is read with `sed`, never sourced. A missing or
-   malformed key fails before any dump. The plaintext-SQL fallback is gone.
+   the documented recipient and is read with `sed`, never sourced. A missing key
+   fails before any dump, and a malformed one is rejected by a **real age
+   preflight** before the lock, the dump or any Docker call. The plaintext-SQL
+   fallback is gone.
 5. **Linux access is enforced, not assumed.** Backups are `2750` directories and
    `0640` artifacts owned by the operator with the backend group; the backend
    user can read but not write, and the private key is not under the backup root.
 6. **The update path reports the exact archive.** `scripts/update-backup.sh` +
    `--result-file` remove the "newest file by mtime" guess and the malformed
-   compose flags.
+   compose flags. Its stdout is exactly the archive path; child progress goes to
+   stderr, so the deploy record gets one clean `backup=<path>` line.
 
 ---
 
@@ -60,6 +65,8 @@ history was rewritten, no published commit amended.
 | C | P1 | `update-local.sh` created plaintext `.sql`, assumed `backups/daily`, guessed the archive | canonical encrypted step, exact path, legacy dumps reported not deleted |
 | D | P1 | Linux access evidenced by mode bits only | runtime test with the real backend UID on a Linux volume and against the live service |
 | E | P2 | Drill built the backend from the current checkout, not the archived commit; timings did not reconcile | detached worktree at the recorded commit; categorised timings with reconciliation |
+| F | P1 | `update-backup.sh` let child progress reach stdout, so `BACKUP_FILE` and the deploy record could hold log lines plus the path | child stdout redirected to stderr; stdout is one validated absolute path; regression test with a progress-emitting stub |
+| G | P1 | age recipient was validated only by `^age1[0-9a-z]+$`, which cannot prove the bech32 checksum; a bad key could fail after the dump started | real age preflight on a throwaway input before the lock/dump/Docker; temp cleaned on success, failure and interrupt; recipient masked in messages |
 
 No credential, key or PII was written to the repository, the backup root or any
 task document. A pre-commit secret scan already guards staged secrets.
@@ -72,7 +79,7 @@ task document. A pre-commit secret scan already guards staged secrets.
 
 | Check | Command | Result |
 |-------|---------|--------|
-| Backup suites | `pytest tests/test_backup_status.py tests/test_backup_scripts.py -q` (in `pos-back`) | **68 passed, 3 skipped** |
+| Backup suites | `pytest tests/test_backup_status.py tests/test_backup_scripts.py -q` (in `pos-back`) | **72 passed, 3 skipped** |
 | Skips | git-worktree tests | no `git` binary in the container (host-only checks) |
 | Syntax | `bash -n` on 8 touched scripts | clean |
 | Python | `py_compile` on the test module | clean |
@@ -117,14 +124,35 @@ Environment caveat: these are Docker Desktop **Linux containers** on Windows 11,
 not an Ubuntu host. POSIX modes come from a Docker volume; the live service uses
 a Windows bind mount where modes are emulated.
 
-### 4.5 Not tested
+### 4.5 Real age validation (corrective patch)
 
-* **Real `age` encryption run.** No `age`, `gpg` or `docker` binary exists in
-  `pos-back:latest`, `backend-api:latest` or `pos-drill-back:587c4e54cbff`.
-  Age selection is covered by tests with an `age` stub. *Simulated, not
-  runtime tested.*
+The independent review's finding was correct for the pre-patch code: the
+`^age1[0-9a-z]+$` shape check cannot verify a bech32 checksum, so a malformed
+recipient could survive until the real `age` call — after the dump had started.
+
+The corrective patch runs a **real age preflight** before the lock, the dump and
+any Docker call: a throwaway input is encrypted with the configured recipient.
+Executed with `age 1.2.1` in an `alpine:3.20` container against the repository
+scripts, a real keypair from `age-keygen`, and a stubbed `docker` that logs every
+call (`tmp/real-age-smoke.sh`, git-ignored):
+
+| Check | Result |
+|-------|--------|
+| Valid generated recipient → full `backup-create.sh` run | exit 0, `encrypted: age`, real 10440-byte `age-encryption.org` ciphertext |
+| Payload decrypts with the generated identity | PASS, 6 tar entries incl. `pg_dump.custom`, `MANIFEST.json`, uploads |
+| Generated config artifact decrypts | PASS |
+| Recipient with one lowercase char flipped (shape-valid, bad checksum) | exit 1 **before any Docker call**; docker log empty; no lock, no archive |
+| age's rejection reason surfaced, recipient masked | `age: error: malformed recipient "age1…": invalid checksum` |
+| Temp preflight directory removed on success and failure | PASS |
+
+Still **not** tested: age on the production target host (the alpine container is
+not the restaurant server), clean-host restore (M10.4b), CI.
+
+### 4.6 Not tested
+
 * Clean-host restore (M10.4b).
-* Any automated CI run for the four commits.
+* Any automated CI run for any M10 commit.
+* `age` on a real Linux host / the production target (container evidence only).
 
 ---
 
@@ -183,7 +211,7 @@ Blocking items:
 2. M10.2 scheduling/promotion not implemented.
 3. M10.3 offsite copy not implemented.
 4. M10.4b clean-host restore not performed.
-5. Real `age` encryption run never executed on a host with `age`.
+5. `age` has been exercised only in a container, not on the production target host.
 6. Customer decisions M10-01..05 open (RPO promise, offsite location, retention,
    key custody, drill cadence).
 7. GST/CA decisions (GST-01..04, 08) and physical hardware acceptance remain open
@@ -193,3 +221,32 @@ Development readiness: the M10.1.x hardening is implemented and locally tested,
 the documentation matches the code, and the remaining work is scoped and
 sequenced. What is missing is not more code in M10.1 — it is the environment
 (CI, a Linux host, a real key) and the customer decisions.
+
+---
+
+## 8. Acceptance corrections after independent review
+
+An independent review of `3c099eead` found two integration defects that the
+earlier tests did not catch. Both are fixed in *this commit*; this section records
+them so the previous claims can be read in the right order.
+
+| # | Defect | Correction | Evidence |
+|---|--------|------------|----------|
+| 1 | `update-local.sh` captured `scripts/update-backup.sh` stdout, but `deploy-backup.sh` printed progress there too, so `BACKUP_FILE` (and the `backup=` line in `last-deploy.txt`) could contain log lines. The old test stub was silent, so it never reproduced. | The child's stdout is redirected to stderr. `update-backup.sh` now prints exactly one line and rejects a non-absolute or multi-line archive path. | New stub emits realistic progress; asserts `stdout == "<archive>\n"`, progress present on stderr, and a failure path emits no archive. |
+| 2 | Age recipients were checked with `^age1[0-9a-z]+$`, which cannot verify the bech32 checksum, so a malformed key could survive until after the dump began. | A real `age` preflight encrypts a throwaway input with the configured recipient before the lock, the dump and any Docker call. Temp files are removed on success, failure and interrupt; age's message is passed through with the recipient masked. | Real `age 1.2.1` (alpine 3.20) + `age-keygen`: valid recipient encrypts and decrypts; one-character-corrupted recipient exits 1 with an empty docker log and no lock or archive. |
+
+Files changed by the correction: `scripts/update-backup.sh`,
+`scripts/backup-create.sh`, `back/tests/test_backup_scripts.py`, and this
+report. `update-local.sh` is unchanged: it captures stdout as before, which is
+now clean by contract.
+
+Tests after the correction: **72 passed, 3 skipped** (git-worktree tests; no git
+in the container), `bash -n` clean on the touched scripts, `python -m py_compile`
+clean. The full backend suite was not re-run for a patch that touches no Python
+application code; its last result stands in §4.2.
+
+Remaining limitation, stated plainly: the preflight proves the *recipient* is
+valid, and the container run proves age encryption/decryption works for this
+script. It does not prove the production host has age installed or a matching
+identity — that is part of M10.3/M10.4b acceptance.
+

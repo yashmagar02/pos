@@ -56,16 +56,25 @@ exit 99
 
 AGE_STUB = """#!/usr/bin/env bash
 set -eu
-out=""; src=""
+out=""; src=""; rec=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -o|--output) out="$2"; shift 2 ;;
-    -r|--recipient|-i|--identity) shift 2 ;;
+    -r|--recipient) rec="$2"; shift 2 ;;
+    -i|--identity) shift 2 ;;
     -d|--decrypt) shift ;;
     *) src="$1"; shift ;;
   esac
 done
 [ -n "$out" ] || { echo "age stub: no output file" >&2; exit 2; }
+if [ "${AGE_STRICT:-0}" -eq 1 ]; then
+  case "$rec" in
+    age1strictvalid*) : ;;
+    *)
+      echo "age: error: failed to parse recipient \\"$rec\\": invalid checksum" >&2
+      exit 1 ;;
+  esac
+fi
 cp "$src" "$out"
 """
 
@@ -404,6 +413,46 @@ def test_create_never_reads_or_exposes_the_private_identity(workspace) -> None:
     result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
     assert result.returncode == 0, result.stderr
     assert "AGE-SECRET-KEY-TEST" not in result.stdout + result.stderr
+
+
+def test_create_rejects_recipient_before_lock_dump_or_docker(workspace) -> None:
+    """A shape-valid but unusable recipient must die in the age preflight."""
+    workspace.config.write_text(
+        "SECRET_KEY=test\nAGE_PUBLIC_KEY=age1looksfinebutchecksumiswrong\n",
+        encoding="utf-8",
+    )
+    (workspace.root / "age-recipient.txt").unlink()
+    env = dict(workspace.env)
+    env.pop("BACKUP_AGE_RECIPIENT_FILE", None)
+    env["BACKUP_ENCRYPTION"] = "auto"
+    env["AGE_STRICT"] = "1"
+    env["TMPDIR"] = str(workspace.tmp)
+    result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+    assert result.returncode != 0
+    assert "age rejected the configured recipient" in result.stderr
+    assert "invalid checksum" in result.stderr  # age's reason survives
+    assert "age1looksfinebutchecksumiswrong" not in result.stderr  # recipient masked
+    assert not Path(env["STUB_LOG"]).exists()  # no docker call
+    assert not (workspace.root / ".lock").exists()  # no lock, no dump
+    assert _archives(workspace.root) == []
+    assert not list(workspace.tmp.glob("pos-age-check-*"))  # temp cleaned up
+
+
+def test_create_preflight_accepts_a_valid_recipient(workspace) -> None:
+    workspace.config.write_text(
+        "SECRET_KEY=test\nAGE_PUBLIC_KEY=age1strictvalidqqqqqqqqqqqqqqqqq\n",
+        encoding="utf-8",
+    )
+    (workspace.root / "age-recipient.txt").unlink()
+    env = dict(workspace.env)
+    env.pop("BACKUP_AGE_RECIPIENT_FILE", None)
+    env["BACKUP_ENCRYPTION"] = "auto"
+    env["AGE_STRICT"] = "1"
+    env["TMPDIR"] = str(workspace.tmp)
+    result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+    assert result.returncode == 0, result.stderr
+    assert len(_archives(workspace.root)) == 1
+    assert not list(workspace.tmp.glob("pos-age-check-*"))
 
 
 def test_create_fails_without_runtime_config(workspace) -> None:
@@ -871,6 +920,10 @@ while [ $# -gt 0 ]; do
     *) shift ;;
   esac
 done
+if [ "${STUB_PROGRESS:-0}" -eq 1 ]; then
+  echo "Database state: RUNNING"
+  echo "Creating encrypted pre-deploy backup under /somewhere"
+fi
 [ "${STUB_DEPLOY_EXIT:-0}" -eq 0 ] || exit "${STUB_DEPLOY_EXIT}"
 printf '{"archive":"%s"}\\n' "$STUB_ARCHIVE" > "$out"
 """
@@ -926,6 +979,27 @@ def test_update_backup_reports_legacy_plaintext_files(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert "legacy plaintext" in result.stderr
     assert (repo / "backups" / "pos_pre_update_20230101_000000_abc.sql").exists()
+
+
+def test_update_backup_stdout_is_only_the_archive_path(tmp_path: Path) -> None:
+    """Child progress must not contaminate the captured archive path."""
+    repo, env, archive = _update_repo(tmp_path)
+    env["STUB_PROGRESS"] = "1"
+    result = _run(repo / "scripts" / "update-backup.sh", env=env, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{archive}\n"
+    assert "Database state: RUNNING" in result.stderr
+    assert "Creating encrypted pre-deploy backup" in result.stderr
+
+
+def test_update_backup_fails_without_emitting_an_archive(tmp_path: Path) -> None:
+    repo, env, _ = _update_repo(tmp_path)
+    env["STUB_PROGRESS"] = "1"
+    env["STUB_DEPLOY_EXIT"] = "1"
+    result = _run(repo / "scripts" / "update-backup.sh", env=env, cwd=tmp_path)
+    assert result.returncode != 0
+    assert result.stdout.strip() == ""
+    assert "pre-update backup failed" in result.stderr
 
 
 def test_update_backup_aborts_when_backup_creation_fails(tmp_path: Path) -> None:

@@ -37,9 +37,13 @@ fi
 RESULT="$(mktemp "${TMPDIR:-/tmp}/pos-update-backup-XXXXXX")"
 trap 'rm -f "$RESULT"' EXIT
 
-DEPLOY_COMPOSE_OPTS="${DEPLOY_COMPOSE_OPTS:-}" "$DEPLOY_BACKUP" --result-file "$RESULT" \
+# Progress stays on stderr: this script's stdout is the archive path only, and
+# update-local.sh captures it into BACKUP_FILE and the deploy record.
+DEPLOY_COMPOSE_OPTS="${DEPLOY_COMPOSE_OPTS:-}" "$DEPLOY_BACKUP" --result-file "$RESULT" >&2 \
     || fail "pre-update backup failed; aborting before any migration"
 
 ARCHIVE="$("$PYTHON_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1]))["archive"])' "$RESULT" 2>/dev/null || true)"
 [[ -n "$ARCHIVE" ]] || fail "no pre-update backup archive was produced; aborting"
+[[ "$ARCHIVE" == /* ]] || fail "pre-update backup reported a non-absolute archive path: $ARCHIVE"
+[[ "$ARCHIVE" != *$'\n'* ]] || fail "pre-update backup reported an ambiguous archive path"
 printf '%s\n' "$ARCHIVE"

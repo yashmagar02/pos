@@ -10,7 +10,7 @@
 #
 # Encryption: age or GnuPG only. There is no unencrypted and no OpenSSL path.
 # If the configured method or recipient is unavailable the run fails before
-# anything is published.
+# anything is published. Age recipients are preflighted by the real age binary.
 #
 # Layout (BACKUP_ROOT defaults to <repo>/backups):
 #   daily/pos-backup-<host>-<UTC>.tar.enc            payload
@@ -141,6 +141,32 @@ case "$ENCRYPTION" in
         ;;
     *) fail "BACKUP_ENCRYPTION must be auto, age or gpg (got '$ENCRYPTION')" ;;
 esac
+
+# Preflight the age recipient with the real age binary on a throwaway input.
+# The `age1...` shape check above cannot verify the bech32 encoding/checksum;
+# age can, and this runs before the lock, the dump or any Docker call.
+AGE_CHECK_DIR=""
+age_preflight() {
+    local dir
+    dir="$(mktemp -d "${TMPDIR:-/tmp}/pos-age-check-XXXXXX")" \
+        || fail "could not create a temporary directory for the age preflight"
+    AGE_CHECK_DIR="$dir"
+    trap 'rm -rf "${AGE_CHECK_DIR:-}"' EXIT INT TERM
+    printf 'pos age recipient preflight\n' > "$dir/plain"
+    if ! age --recipient "$AGE_RECIPIENT" --output "$dir/cipher" "$dir/plain" 2> "$dir/stderr"; then
+        # Mask the recipient if age echoes it; a public key still does not belong in logs.
+        sed -E 's/age1[0-9a-z]+/age1…/g; s/^/    /' "$dir/stderr" >&2 || true
+        fail "age rejected the configured recipient (malformed or unsupported): refusing to encrypt"
+    fi
+    [[ -s "$dir/cipher" ]] || fail "age preflight produced no ciphertext: refusing to encrypt"
+    rm -rf "$dir"
+    AGE_CHECK_DIR=""
+    trap - EXIT INT TERM
+}
+
+if [[ "$ENCRYPTION" == "age" ]]; then
+    age_preflight
+fi
 
 encrypt_file() {  # encrypt_file <src> <dst>
     local src="$1" dst="$2"
