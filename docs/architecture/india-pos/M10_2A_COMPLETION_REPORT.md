@@ -2,15 +2,17 @@
 
 **Date:** 2026-12-14 (IST)
 **Branch:** `india-pos-development`
-**Implementation commits:** `12ce949df` (M10.2a) and this M10.2a.1 correction
+**Implementation commits:** `12ce949df` (M10.2a), `3964c29c7` + `a181e818f`
+(M10.2a.1), `3c6dd325f` (M10.2a.2)
 **Status:** **Implemented, locally tested** (pytest inside Docker Desktop Linux
-containers, plus live runs against the running stack and one real-`age` run on a
-tmpfs that was allowed to fill). **Not Linux-runtime tested** on a systemd host,
-**not CI validated**, **not a production sign-off**.
+containers, plus live runs against the running stack, one real-`age` run on a
+tmpfs that was allowed to fill, and a real tar measurement of a 5,000-file
+fixture). **Not Linux-runtime tested** on a systemd host, **not CI validated**,
+**not a production sign-off**.
 
 ---
 
-## 0. Correction history (M10.2a → M10.2a.1)
+## 0. Correction history (M10.2a → M10.2a.1 → M10.2a.2)
 
 M10.2a shipped this estimate:
 
@@ -25,19 +27,32 @@ two. The review also found the "early lower bound" used the newest encrypted
 archive size, which is not a bound at all: ciphertext is smaller than the tar and
 an older database says nothing about the next dump.
 
-M10.2a.1 corrects both, and adds the safety checks the review asked for. The file
+M10.2a.1 corrected both, and added the safety checks the review asked for. The file
 lifecycle itself was **not** refactored: the duplications exist for verification
 and for "plaintext is never published", and trading them away would re-open the
 whole create path.
 
+A second review of M10.2a.1 found the remaining gap: the uploads term still came
+from `du -sb`, which measures file content, not the archive that is actually
+written. Tar adds a 512-byte header per entry, padding per file, long-name/PAX
+blocks and directory entries; thousands of tiny or empty files make the tar much
+larger than `du -sb` reports. Available **inodes** were also unchecked, although
+extraction recreates every uploads entry in staging. M10.2a.2 closes both, and
+adds a post-capture re-check so uploads that grow after the preflight cannot
+silently invalidate the estimate.
+
 | Issue found in review | Correction |
 |-----------------------|------------|
-| Peak is three copies, not two | `estimate = 3 × (D_est + U) + 2 MiB`, with a measured peak assertion (§ 6.2) |
-| Previous encrypted archive used as a "lower bound" | Removed from the decision; the newest **verified** set is reported only |
-| Uploads missing/unreadable treated as zero | Missing dir refuses; unknown `du` refuses |
-| Only `daily/` writability probed | Staging directory (where `.staging-*` is really created) is probed; `BACKUP_STAGING_DIR` honoured by both scripts |
-| `pg_database_size` called an upper bound | Documented as a deliberate 25% margin, with live dump measurements (§ 2.1) |
-| `df`/`stat`/`du`/`find` failures | All fail closed with a specific refusal message |
+| Peak is three copies, not two (a.1) | `3 × dump + 2 × uploads archive + uploads on disk + 2 MiB`, with a measured peak assertion (§ 6.2) |
+| Previous encrypted archive used as a "lower bound" (a.1) | Removed from the decision; the newest **verified** set is reported only |
+| Uploads missing/unreadable treated as zero (a.1) | Missing dir refuses; unknown `du` refuses |
+| Only `daily/` writability probed (a.1) | Staging directory (where `.staging-*` is really created) is probed; `BACKUP_STAGING_DIR` honoured by both scripts |
+| `pg_database_size` called an upper bound (a.1) | Documented as a deliberate 25% margin, with live dump measurements (§ 2.1) |
+| `df`/`stat`/`du`/`find` failures (a.1) | All fail closed with a specific refusal message |
+| `du -sb` ignores tar headers/padding for many tiny files (a.2) | The archive representation is **measured**: `tar -C <parent> -cf - <dir> \| wc -c`, counted twice (plaintext tar + ciphertext) |
+| Extraction needs inodes, not only bytes (a.2) | `df -Pi` free inodes must cover `uploads entries + 16`; unknown inode data refuses |
+| Uploads can grow between preflight and capture (a.2) | Second mode `--stage-check <payload>` re-checks the real staged payload before the tar; failure publishes nothing |
+| Old `du -sb` uploads floor (a.2) | Floor is `2 × uploads archive + uploads on disk + 2 MiB`, still before the DB query |
 
 ## 1. Scope
 
@@ -60,7 +75,9 @@ inherit it (§ 3).
 | 3 | Staging directory exists and is writable | probe file inside `BACKUP_STAGING_DIR` | refuse `staging directory does not exist` / `is not writable` |
 | 4 | Available bytes known | `df -Pk` on staging and destination, `min()` of both | refuse `cannot determine free space` |
 | 5 | Staging and destination on one filesystem | `stat -c %d` equality | refuse `different filesystems` |
-| 6 | Uploads size known | `du -sb` of `BACKUP_UPLOADS_DIR`; a missing dir is unknown, never zero | refuse `uploads directory is missing` / `cannot determine uploads size` |
+| 6 | Uploads size, archive representation and entry count known | `du -sb` (apparent, reported), `du -s --block-size=1` (extracted cost), `tar -cf - \| wc -c` (archive cost), `find \| wc -l` (entries); a missing dir is unknown, never zero | refuse `uploads directory is missing` / `cannot determine uploads size` / `cannot determine uploads disk usage` / `cannot measure the uploads archive` |
+| 6b | Staging filesystem has enough free inodes | `df -Pi` on `BACKUP_STAGING_DIR` ≥ `uploads entries + 16` | refuse `insufficient free inodes` / `cannot determine free inodes (filesystem does not report them)` |
+| 6c | Uploads did not outgrow the estimate during capture | `backup-preflight.sh --stage-check <payload>` measures the real staged payload and requires room for two more copies | refuse `staged payload no longer fits` (nothing published) |
 | 7 | Existing verified backups listable | `find` newest-first, verified with `backup-set.py verify`; reported only, never used for capacity | refuse `cannot list existing backups` / `cannot stat existing archive` |
 | 8 | Database size known | `pg_database_size(current_database())` via `docker exec` (read-only) | refuse `cannot determine database size` |
 | 9 | Reserve known | `BACKUP_MIN_FREE_BYTES`: env → `config.env` (read with `sed`, never sourced) → 512 MiB | refuse `malformed …` |
@@ -69,22 +86,47 @@ Capacity model, **no compression ratio assumed**:
 
 ```
 D_est    = pg_database_size + 25%                   # deliberate margin, not a bound
-estimate = 3 × (D_est + uploads) + 2 MiB
+U_tar    = measured `tar -cf -` stream size         # headers, padding, PAX, dirs
+U_disk   = measured `du -s --block-size=1`          # what extraction really occupies
+estimate = 3 × D_est + 2 × U_tar + U_disk + 2 MiB
 usable   = available − reserve
 safe     = usable ≥ estimate
 ```
 
-Why 3: payload (`pg_dump.custom` + uploads), the plaintext payload tar, and the
-`age` ciphertext all exist when `age` finishes; the plain tar is removed only
-afterwards. `2 MiB` covers `MANIFEST.json`, the sidecar, both checksum files,
-`config.env` plus its plaintext tar and ciphertext, and tar headers.
+Why 3: payload (`pg_dump.custom` + extracted uploads), the plaintext payload tar,
+and the `age` ciphertext all exist when `age` finishes; the plain tar is removed
+only afterwards. The dump is counted three times, the uploads once as extracted
+files and twice inside the archives, which is exactly the lifecycle. `2 MiB`
+covers `MANIFEST.json`, the sidecar, both checksum files, `config.env` plus its
+plaintext tar and ciphertext, and tar end-of-archive blocks.
+
+`U_tar` is measured, not modelled: header size depends on name length, file type
+and PAX extensions, and an analytic guess is how the original 2× model went wrong.
+Cost is one extra read of the uploads tree into `wc -c` — no staging file, no
+Docker call, no database access. The real create path tars `uploads` from inside
+`payload/` with one extra sibling member (`pg_dump.custom`, `MANIFEST.json`), which
+is covered by the 2 MiB allowance.
+
+Inodes: extraction recreates every uploads file and directory in staging, so bytes
+alone do not prove the run can finish on a filesystem with few inodes left. `16`
+covers the staging dir, lock dir, five published artifacts and the config staging.
+A `df -Pi` that reports `-` (no inode data, e.g. a Windows/CIFS share) fails
+closed rather than assuming unlimited inodes.
 
 The check refuses in two stages:
 
-1. **Uploads-only floor** `3 × U + 2 MiB`, before any Docker call. Uploads must be
-   staged three times whatever the database turns out to be, so an impossible disk
-   is refused without asking the database.
+1. **Uploads-only floor** `2 × U_tar + U_disk + 2 MiB`, before any Docker call.
+   It is a strict subset of the full estimate (the dump term is ≥ 0), so it never
+   refuses a run the full model would allow, and it saves the database query when
+   the uploads alone cannot fit.
 2. **Full estimate** with the live database size.
+
+A third check runs *after* capture: `--stage-check` measures the payload that
+really exists (dump + extracted uploads + manifest) and requires
+`free − reserve ≥ 2 × payload + 2 MiB` before the tar starts. Uploads are not an
+immutable snapshot — the app keeps writing while the backup runs — so growth is
+detected instead of assumed away. If it fails, nothing is published and the staged
+files are removed.
 
 ### 2.1 Is `pg_database_size()` a defensible stand-in for the dump?
 
@@ -111,8 +153,9 @@ preflight: backup root      <root>
 preflight: staging fs dev   <dev> (destination <dev>)
 preflight: available        <bytes> B
 preflight: database         <bytes> B (dump estimate <bytes> B, +25% margin)
-preflight: uploads          <bytes> B
-preflight: estimated        <bytes> B (3 x (dump + uploads) + 2097152 B)
+preflight: uploads          <bytes> B apparent, <bytes> B on disk, <n> entries, archive <bytes> B
+preflight: inodes           <free> free, <needed> needed
+preflight: estimated        <bytes> B (3 x dump + 2 x uploads archive + uploads on disk + 2097152 B)
 preflight: reserve          <bytes> B (<source>)
 preflight: newest verified  <name> (<bytes> B, left untouched) | none
 preflight: safe             yes|no
@@ -120,14 +163,17 @@ preflight: OK
 ```
 
 The floor path prints `estimated        at least <bytes> B (uploads only,
-database size not queried)`. On refusal: `PREFLIGHT REFUSED: <reason>` on stderr
-plus "No dump was started, no lock taken, no backup published, no pruning done.",
-exit 1.
+database size not queried)`. The stage check prints `staged payload`,
+`remaining need`, `available`, `reserve`, `safe`. On refusal:
+`PREFLIGHT REFUSED: <reason>` on stderr plus "No dump was started, no lock taken,
+no backup published, no pruning done." (or, after capture, "No archive was
+published and no pruning was done; the staged files are removed."), exit 1.
 
 ## 3. Integration point
 
 `scripts/backup-create.sh` → `scripts/backup-preflight.sh` (before `mkdir
-"$LOCK_DIR"` and before `pg_dump`); `scripts/deploy-backup.sh` and
+"$LOCK_DIR"` and before `pg_dump`), then the same script again as
+`--stage-check` immediately before the payload tar; `scripts/deploy-backup.sh` and
 `scripts/update-backup.sh` both call `backup-create.sh`. `backup-create.sh` now
 creates its `.staging-*` directory in `BACKUP_STAGING_DIR` (default the backup
 root) and passes the same directory to the preflight, so the writability probe and
@@ -149,6 +195,12 @@ the real work use one location. Static tests assert the ordering and both caller
   tests), `M10_BACKUP_DR.md` (§ 6.1, § 6.2, § 7.1),
   `M10_DEVELOPMENT_READINESS_REPORT.md`, `IMPLEMENTATION_ROADMAP.md`,
   `PENDING_DECISIONS.md`.
+* Modified (M10.2a.2): `scripts/backup-preflight.sh` (measured uploads archive,
+  `du -sB1` extracted cost, entry count, inode preflight, `--stage-check` mode,
+  new output lines), `scripts/backup-create.sh` (`run_preflight()` helper, stage
+  check before the payload tar, header docs),
+  `back/tests/test_backup_scripts.py` (disk-usage peak sampling, 9 new tests),
+  and the M10 docs listed above.
 
 ## 5. Tests
 
@@ -159,17 +211,31 @@ docker run --rm -e POS_REPO_ROOT=/repo -v "$PWD:/repo:ro" -w /repo/back \
   pos-back:latest python -m pytest tests/test_backup_status.py tests/test_backup_scripts.py -q
 ```
 
-**94 passed, 3 skipped** (77.41 s). M10.2a baseline was 84 passed, 3 skipped; the
-3 skips are the git-worktree tests (no `git` in the container) and were already
-skipped. No existing test was weakened.
+**103 passed, 3 skipped** (67.24 s in the final M10.2a.2 run). M10.2a.1 was
+94 passed / 3 skipped, M10.2a 84 / 3. The 3 skips are the git-worktree tests (no
+`git` in the container) and were already skipped. No existing test was weakened.
 
-New tests (10) for the correction:
+New tests (9) for M10.2a.2:
+
+| Test | What it proves |
+|------|----------------|
+| `test_preflight_counts_archive_overhead_for_many_tiny_files` | 2,000 one-byte files: printed estimate uses the measured tar stream, and tar is more than `du -sb` + 2,000 × 512 B; the a.1 formula is strictly smaller |
+| `test_preflight_reports_the_entry_count_it_checked_for_inodes` | Nested, empty and empty-directory entries are counted and reported; tar exceeds the sum of file sizes |
+| `test_preflight_estimate_covers_a_many_tiny_files_peak` | 1,500 tiny files + dump: real staging peak ≤ estimate, and the published set still verifies |
+| `test_preflight_estimate_covers_a_mixed_large_and_small_tree` | 2 MiB file + 300 tiny files + dump: estimate ≥ measured model, peak ≤ estimate |
+| `test_preflight_refuses_when_free_inodes_are_insufficient` | 10 free inodes vs 40 entries: refusal, no staging dir |
+| `test_preflight_fails_closed_when_inode_count_is_unknown` | `df -Pi` reporting `-`: refusal `cannot determine free inodes` |
+| `test_preflight_fails_closed_when_the_archive_cannot_be_measured` | Failing `tar`: refusal `cannot measure the uploads archive` |
+| `test_create_refuses_when_the_payload_outgrows_the_preflight` | Disk shrinks after the preflight: `--stage-check` refuses, no lock, no staging, seeded set byte-for-byte unchanged |
+| `test_create_write_failure_publishes_nothing_and_keeps_the_verified_set` | ENOSPC during the tar: no lock, no staging, seeded verified set byte-for-byte unchanged |
+
+New tests (10) for M10.2a.1:
 
 | Test | What it proves |
 |------|----------------|
 | `test_preflight_refuses_a_large_database_before_the_dump` | No previous archive, huge database: refusal, `pg_database_size` queried, `pg_dump` never called, no lock, no archive |
 | `test_preflight_does_not_trust_a_small_previous_archive` | A 4 KiB "archive" present, database huge: still refuses; the archive is left in place |
-| `test_preflight_estimates_three_coexisting_copies_plus_allowance` | Printed estimate equals `3 × (D + 25% + U) + 2 MiB` exactly |
+| `test_preflight_estimates_three_coexisting_copies_plus_allowance` | Printed estimate equals `3 × D_est + 2 × tar + du -sB1 + 2 MiB` exactly (updated by a.2) |
 | `test_preflight_estimate_covers_the_measured_staging_peak` | Measures the real staging peak with the age stub and asserts `peak ≥ 2×(D+U)` and `peak ≤ estimate` |
 | `test_preflight_refuses_an_unwritable_staging_directory` | Staging writability is checked, not only `daily/` |
 | `test_preflight_refuses_a_missing_staging_directory` | Missing staging refuses with a specific message |
@@ -195,10 +261,13 @@ failed, 19 skipped, failures classified in `M10_DEVELOPMENT_READINESS_REPORT.md`
 
 ## 6. Evidence
 
-### 6.1 Live preflight against the running stack
+### 6.1 Live preflight against the running stack (M10.2a.1; formula superseded)
 
 `tmp/m102a-preflight-evidence.log` (not committed), real `df`, `stat`, `du`,
-`docker exec`, no stubs:
+`docker exec`, no stubs. These numbers were produced by the **a.1** formula; a.2
+changes the uploads term and adds the inode line, so the absolute `estimated`
+value here is historical, not current. The refusal behaviour in cases C and D is
+unchanged and re-exercised in § 6.3/§ 6.4.
 
 | Case | Condition | Result |
 |------|-----------|--------|
@@ -208,8 +277,8 @@ failed, 19 skipped, failures classified in `M10_DEVELOPMENT_READINESS_REPORT.md`
 | D | `BACKUP_UPLOADS_DIR` missing | exit 1, `uploads directory is missing`, no lock, no staging, no artifact |
 
 Case C actually hits the **uploads-only floor** path (`estimated at least
-2,332,490 B (uploads only, database size not queried)`), i.e. the cheapest refusal
-happens without touching the database.
+2,332,490 B (uploads only, database size not queried)` under the a.1 formula), i.e.
+the cheapest refusal happens without touching the database.
 
 ### 6.2 Peak measurement with the real `age` binary
 
@@ -220,10 +289,10 @@ encryption finishes:
 
 ```
 database used for the estimate : 8388608 B
-uploads                       : 4194304 B
-staging samples after age runs : 0 37776909 25202543 B
-observed staging peak         : 37776909 B
-preflight estimate (new 3x)   : 46137344 B
+uploads (measured archive)    : 4198400 B (4 MiB content)
+staging samples after age runs : 8192 37814272 25255936 B
+observed staging peak         : 37814272 B
+preflight estimate (a.2)      : 46157824 B
 old 2x formula would allow    : 26214400 B
 peak <= new estimate          : yes
 peak >  old estimate          : yes
@@ -240,11 +309,13 @@ printed estimate, and would have been accepted by the old 2× formula.
 ### 6.3 Disk-full injection (real ENOSPC)
 
 `tmp/disk-full-evidence.log` (not committed): a 24 MiB tmpfs, a stub database that
-reports 3 MiB while `pg_dump` really writes 9 MiB (preflight estimate 17,039,360 B,
-available 24,109,056 B → `safe yes`), then the disk really fills during `age`:
+reports 1 MiB while `pg_dump` really writes 30 MiB (preflight estimate 9,187,328 B,
+available 24,109,056 B → `safe yes`), so the disk really fills while the payload is
+created:
 
 ```
-age: error: write /work/backups/.staging-VUuIrr/...tar.enc: no space left on device
+[1/7] pg_dump
+cat: write error: No space left on device
 exit: 1
 lock:      absent
 staging:   0 dir(s)
@@ -254,14 +325,68 @@ published: 0 file(s)
 So an underestimated dump is not silently published: the run aborts, the partial
 staging directory and the lock are removed, and `daily/` is untouched. This does
 not make the estimate exact — it bounds the damage of the case the estimate
-cannot see.
+cannot see. The tar/ciphertext ENOSPC path is covered deterministically by
+`test_create_write_failure_publishes_nothing_and_keeps_the_verified_set`.
 
 ### 6.4 Refusal through the full create path
 
 `tmp/refusal-evidence.log` (not committed): real `age`, real preflight, an
 impossible reserve → `backup preflight refused`, exit 1, lock absent, 0 staging
 dirs, 0 published files, and the `docker` stub logged **no call at all** — the
-database is not even queried when the uploads floor cannot fit.
+database is not even queried when the uploads floor cannot fit. The floor in this
+run is `3,694,592 B` (2 × 1,054,720 B archive + 1,048,576 B on disk + 2 MiB).
+
+### 6.5 Measured small-file evidence (why `du -sb` was not enough)
+
+`tmp/tiny-evidence.sh` / `.log` (not committed), real `du` and GNU tar 1.35 on a
+fixture with 5,000 one-byte files, one empty file and one empty directory:
+
+| Measure | Result |
+|---------|--------|
+| Entries (`find -mindepth 1`) | 5,003 |
+| `du -sb` (apparent content) | 5,000 B |
+| `du -s --block-size=1` (what extraction occupies) | 6,430,720 B |
+| `tar -C . -cf - uploads \| wc -c` (archive) | 5,130,240 B |
+| Tar overhead above apparent | 5,125,240 B (≈ 1,025 B per file) |
+| New estimate for a 2 MiB database | **26,652,672 B** |
+| M10.2a.1 formula for the same fixture | 9,976,472 B |
+| Difference | +16,676,200 B that a.1 did not reserve |
+
+### 6.6 Real create run on a small-file tree, with the real `age`
+
+`tmp/peak-tiny-evidence.sh` / `.log` (not committed): the real
+`backup-create.sh`, real GNU tar and real `age`, a 2 MiB dump and 3,000 one-byte
+files plus an empty file and an empty directory, with the staging directory
+measured (block usage) after each encryption:
+
+```
+uploads apparent            : 3000 B
+uploads archive             : 3082240 B
+staged payload              : 14524416 B          (stage-check output)
+observed staging peak       : 24907776 B
+preflight estimate (a.2)    : 28499968 B
+M10.2a.1 formula would allow:  9970472 B
+peak <= new estimate        : yes
+peak >  old estimate        : yes
+```
+
+The five-artifact set was published and verified. The peak is 2.5× the a.1
+allowance, and still below the a.2 estimate, because the tiny-file archive cost
+(headers and per-file padding, counted twice) is now measured rather than assumed.
+
+The staged-payload guard itself was exercised end-to-end by the `--stage-check`
+run inside the disk-full case above, and deterministically by
+`test_create_refuses_when_the_payload_outgrows_the_preflight` (disk shrinks after
+the preflight → refusal, no lock, no staging, seeded set unchanged).
+
+### 6.7 Inodes on this workstation
+
+Git Bash on Windows reports `df -Pi` inode columns as `-` (`C: - - - - /c`), so the
+new inode check **refuses** a preflight run from the Windows checkout:
+`cannot determine free inodes (filesystem does not report them)`. That is the
+intended fail-closed behaviour — the backup host is Linux, where `df -Pi` reports
+real numbers (the container runs in § 6.5/6.6 printed e.g. `66379916 free, 3020
+needed`). It is recorded here so nobody reads the Windows refusal as a regression.
 
 ## 7. Not done (by scope and by blocker)
 
@@ -298,5 +423,17 @@ database is not even queried when the uploads floor cannot fit.
    lifecycle; the 25% dump margin is deliberate and measured on one small data set
    (see § 2.1). A larger, less compressible database could still fill the disk
    mid-run — § 6.3 shows that failure is contained, not prevented.
+6. **Uploads are not an immutable snapshot.** The four uploads measurements
+   (`du -sb`, `du -sB1`, `find`, `tar`) are separate passes over a directory the
+   running app still writes to, so they agree only approximately and can each see
+   a different tree. The post-capture `--stage-check` catches **net growth** that
+   no longer fits; it does not freeze the tree. A file added after the stage check
+   but before/during the tar is captured by the tar and counted by the ciphertext,
+   and the 2 MiB allowance plus the measured archive size absorb the small drift —
+   but this is a guard, not a snapshot guarantee.
+7. **Inode check is Linux-only in practice.** `df -Pi` on a Windows/CIFS mount
+   reports `-`, so the preflight refuses there (§ 6.7). The needed count is
+   `uploads entries + 16`, i.e. it covers extraction and the backup working files,
+   not other processes' inode use on the same filesystem during the run.
 
 **Production verdict: unchanged — NO-GO.**

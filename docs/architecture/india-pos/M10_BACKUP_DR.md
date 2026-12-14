@@ -12,8 +12,10 @@ drill. Evidence: `M10_1_1_COMPLETION_REPORT.md`, `M10_1_2_COMPLETION_REPORT.md`,
 A clean-host restore drill, offsite upload and weekly/monthly promotion are **not**
 implemented (M10.3/M10.4b/M10.2c).
 **M10.2a (2026-12-14):** disk-space preflight before lock/dump/staging, in the
-canonical path; systemd unit templates prepared but **not enabled**; weekly/monthly
-promotion designed, **not implemented**. Evidence: `M10_2A_COMPLETION_REPORT.md`.
+canonical path, corrected in M10.2a.1 (three-copy peak) and M10.2a.2 (measured
+uploads archive, inode check, post-capture re-check); systemd unit templates
+prepared but **not enabled**; weekly/monthly promotion designed, **not
+implemented**. Evidence: `M10_2A_COMPLETION_REPORT.md`.
 **Branch:** `india-pos-development`
 **Depends on:** M7 (LAN deployment), M9 (offline queue semantics)
 **Feeds:** M11 (security review), M12 (pilot packaging)
@@ -189,13 +191,13 @@ creates a verified set; `EXISTING_STOPPED`/`EXISTING_VOLUME` abort; only `ABSENT
 Docker error, invalid Compose config or ambiguous output is `UNKNOWN` and aborts.
 There is no plaintext SQL fallback anywhere.
 
-### 6.1 Disk-space preflight (M10.2a.1 — implemented, locally tested)
+### 6.1 Disk-space preflight (M10.2a.2 — implemented, locally tested)
 
 `scripts/backup-preflight.sh` runs inside `scripts/backup-create.sh` **before the
 lock, before `pg_dump`, before any staging file or Docker call other than a
-read-only size query**, so every path that creates a backup (deploy, update,
-schedule) inherits it. It refuses — exit 1, message on stderr, nothing written —
-when:
+read-only size query**, and again as `--stage-check` right before the payload tar,
+so every path that creates a backup (deploy, update, schedule) inherits it. It
+refuses — exit 1, message on stderr, nothing written — when:
 
 | Check | How | Refusal |
 |-------|-----|---------|
@@ -203,10 +205,12 @@ when:
 | Staging directory exists and is writable | `BACKUP_STAGING_DIR` must exist; a probe file is written there | `staging directory does not exist` / `staging directory is not writable` |
 | Free space known | `df -Pk` on staging and destination | `cannot determine free space` |
 | Same filesystem | `stat -c %d` on both | `different filesystems` |
-| Uploads size known | `du -sb` of the host uploads dir; missing dir = unknown, never zero | `uploads directory is missing` / `cannot determine uploads size` |
+| Uploads measurable | `du -sb` (apparent, reported), `du -s --block-size=1` (extracted cost), `tar -C <parent> -cf - <dir> \| wc -c` (archive cost), `find \| wc -l` (entries); missing dir = unknown, never zero | `uploads directory is missing` / `cannot determine uploads size` / `cannot determine uploads disk usage` / `cannot measure the uploads archive` |
+| Free inodes known and sufficient | `df -Pi` on the staging filesystem ≥ `uploads entries + 16` | `cannot determine free inodes (filesystem does not report them)` / `insufficient free inodes` |
 | Existing archives listable | `find` over `daily/`; the newest **verified** set is reported, never used for capacity | `cannot list existing backups` |
 | Database size known | `pg_database_size(current_database())` via `docker exec`, read-only | `cannot determine database size` |
 | Reserve known | `BACKUP_MIN_FREE_BYTES` (env → config file → 512 MiB) | `malformed BACKUP_MIN_FREE_BYTES` |
+| Payload still fits after capture | `--stage-check <payload>`: measured `du -sB1` of the real payload, then `free − reserve ≥ 2 × payload + 2 MiB` | `staged payload no longer fits` (nothing published, staged files removed) |
 
 **Peak storage of the current implementation.** `backup-create.sh` keeps these
 files in one staging directory (`BACKUP_STAGING_DIR`, default the backup root)
@@ -214,21 +218,19 @@ on the same filesystem as the destination:
 
 | Stage | Files present in staging |
 |-------|--------------------------|
-| after `pg_dump` + uploads | `payload/pg_dump.custom` + `payload/uploads` = D + U |
-| after `tar` | + `<archive>.plain.tar` = D + U |
-| during `age` | + `<archive>.tar.enc` being written = D + U |
+| after `pg_dump` + uploads | `payload/pg_dump.custom` + extracted `payload/uploads` = D + U<sub>disk</sub> |
+| after `tar` | + `<archive>.plain.tar` = D + U<sub>tar</sub> |
+| during `age` | + `<archive>.tar.enc` being written = D + U<sub>tar</sub> |
 | after `rm` of the plain tar | payload + ciphertext, then config staged and encrypted |
 
-The three copies are all present when `age` finishes, so the worst case of the
-current lifecycle is `3 x (D + U)` plus configuration artifacts, hashes, the
-sidecar manifest and tar headers. The file lifecycle was kept as it is (no
-streaming refactor): every duplication exists for verification and for the
-rule that plaintext is never published, and was not traded away to lower the
-estimate.
+The three copies are all present when `age` finishes. The dump appears three times;
+the uploads appear once as extracted files and twice inside the archives:
 
 ```
 D_est    = pg_database_size + 25% margin
-estimate = 3 x (D_est + U) + 2 MiB
+U_tar    = measured tar stream size (headers, padding, PAX, directory entries)
+U_disk   = measured `du -s --block-size=1` of the uploads tree
+estimate = 3 x D_est + 2 x U_tar + U_disk + 2 MiB
 usable   = available bytes - reserve
 safe     = usable >= estimate
 ```
@@ -238,36 +240,58 @@ safe     = usable >= estimate
   23,836,351 B database → 461,557 B compressed, 543,233 B with `-Z 0`). The 25%
   margin covers per-object headers, catalogs and poorly compressible data. It is
   a **deliberate margin, not a proven mathematical upper bound**.
-* `U`: `du -sb` of the uploads directory as the app container exposes it.
+* `U_tar` **is measured, not modelled.** `du -sb` reports file content, but the
+  archive also carries a 512-byte header per entry, padding per file, long-name/
+  PAX blocks and directory entries. On a 5,000-file, one-byte fixture `du -sb`
+  reported 5,000 B while the tar was 5,130,240 B (§ 6.1 evidence in
+  `M10_2A_COMPLETION_REPORT.md`). Cost: one extra read of the uploads tree into
+  `wc -c`, no staging file and no Docker call.
+* `U_disk`: what the extracted copy really occupies (block-rounded), i.e. what
+  staging pays.
 * `2 MiB`: `MANIFEST.json`, the sidecar, checksums, `config.env` plus its
-  plaintext tar and ciphertext, and tar headers.
+  plaintext tar and ciphertext, and tar end-of-archive blocks.
+* **Inodes:** extraction recreates every uploads entry, so `df -Pi` free inodes
+  must cover `uploads entries + 16` (staging dir, lock dir, five published
+  artifacts, config staging). A filesystem that reports no inode data (`-`, e.g.
+  a Windows/CIFS share) fails closed.
 * **No compression ratio is assumed anywhere.**
 
-Two-stage refusal, in this order:
+Three-stage refusal, in this order:
 
-1. **Uploads-only floor** `3 x U + 2 MiB`, before any Docker call. Uploads must
-   exist three times at peak whatever the database turns out to be, so if even
-   that cannot fit the run is refused without asking the database.
+1. **Uploads-only floor** `2 x U_tar + U_disk + 2 MiB`, before any Docker call. It
+   is a strict subset of the full estimate (the dump term is ≥ 0), so it never
+   refuses a run the full model would allow, and it saves the database query when
+   the uploads alone cannot fit.
 2. **Full estimate** with the live database size.
+3. **Post-capture re-check** after the uploads are extracted: the payload that
+   really exists must still leave room for the plaintext tar and the ciphertext.
+   Uploads are not an immutable snapshot, so growth is detected rather than
+   assumed away; on failure the staged files are removed and nothing is published.
 
-The previous formula (`2 x (D + U) + 1 MiB`) understated the peak by one copy.
-It also used the newest encrypted archive as an early lower bound, which is not
-a bound: `age` output is smaller than the plaintext tar, and the archive of an
-older database says nothing about the next dump. Both are corrected; the newest
-verified set is now only reported and never participates in the decision.
+The previous formulas were `2 x (D + U) + 1 MiB` (M10.2a: understated the peak by
+one copy) and `3 x (D_est + du -sb U) + 2 MiB` (M10.2a.1: ignored tar overhead and
+inodes). The M10.2a.1 formula also used the newest encrypted archive as an early
+lower bound, which is not a bound: `age` output is smaller than the plaintext tar,
+and the archive of an older database says nothing about the next dump. The newest
+verified set is now only reported.
 
 Output (stdout) is `backup root`, `staging fs dev`, `available`, `database`,
-`uploads`, `estimated`, `reserve`, `newest verified`, `safe yes|no`; it prints no
-secret, key or identity material.
+`uploads` (apparent / on disk / entries / archive), `inodes`, `estimated`,
+`reserve`, `newest verified`, `safe yes|no`; it prints no secret, key or identity
+material. The stage check prints `staged payload`, `remaining need`, `available`,
+`reserve`, `safe`.
 
 A refused run leaves **no lock, no staging dir, no artifact, no pruning** and does
 not touch the newest verified archive. Changing the reserve is a config change
 (`BACKUP_MIN_FREE_BYTES` in `config.env`), documented in
 `config.env.local.example`.
 
-Evidence (see `M10_2A_COMPLETION_REPORT.md`): the peak the real
-`backup-create.sh` + real `age` reached on a measured run was 3.0 x (D + U),
-below the printed estimate and above what the old 2x formula allowed.
+Evidence (see `M10_2A_COMPLETION_REPORT.md` § 6): the peak the real
+`backup-create.sh` + real `age` reached on a measured run is 3.0 x (D + U), below
+the printed estimate and above what the old 2x formula allowed; on a 3,000-file
+tiny-file tree the peak was 24,907,776 B against a 28,499,968 B estimate and a
+9,970,472 B a.1 allowance; a real ENOSPC and a shrunk-disk re-check both leave no
+lock, no staging and nothing published.
 
 ### 6.2 systemd schedule (M10.2b — assets prepared, NOT enabled)
 
@@ -349,9 +373,10 @@ not a host acceptance.
   endpoint, or an operator-mounted path). When the WAN is down the archive waits
   in `pending-upload/`; a backlog older than 3 days is a warning in the status
   endpoint and the admin UI, not a silent queue.
-* **Disk-full guard (M10.2a, implemented):** `scripts/backup-preflight.sh` (§ 6.1)
-  refuses a run that cannot fit before the lock and the dump; the last verified
-  archive is never at risk from an out-of-space run.
+* **Disk-full guard (M10.2a.2, implemented):** `scripts/backup-preflight.sh` (§ 6.1)
+  refuses a run that cannot fit before the lock and the dump, checks free inodes
+  for the extracted uploads, and re-checks the real staged payload before the
+  payload tar; the last verified archive is never at risk from an out-of-space run.
 
 ### 7.1 Weekly/monthly promotion design (M10.2c — designed, not implemented)
 
@@ -461,7 +486,7 @@ Status reads the sidecar files, not a new table - **no migration in M10**.
 | **M10.1.3** | `update-local.sh` moved to the canonical encrypted path (no plaintext fallback); Docker state detection includes stopped containers and data volumes; Linux UID acceptance test | Update aborts before checkout on any backup failure; ambiguous DB state fails closed |
 | **M10.1.4** | `AGE_PUBLIC_KEY` in `config.env` is the authoritative recipient; explicit `UNKNOWN` Docker state model; exact archive path returned by `--result-file`; `scripts/update-backup.sh`; non-Linux/host runtime acceptance against the live Compose service | Malformed/missing key fails before work; every Docker error aborts; no legacy SQL is ever created |
 | **M10.2** | Disk-space preflight and safe full-disk behaviour (refuse a run that cannot fit, no partial archive), backup schedule/timer install doc, weekly and monthly retention promotion with verification | A run that cannot fit fails loudly and leaves the last good archive; scheduled runs are installed and observable; promotion keeps the newest verified archive per tier |
-| ↳ **M10.2a** | `scripts/backup-preflight.sh` in the canonical create path; reserve configurable via `BACKUP_MIN_FREE_BYTES`; two-stage estimate; fail-closed on unknown capacity/permissions/filesystem | **Implemented, locally tested** (84 passed / 3 skipped; live failure injection) — see `M10_2A_COMPLETION_REPORT.md` |
+| ↳ **M10.2a** | `scripts/backup-preflight.sh` in the canonical create path; reserve configurable via `BACKUP_MIN_FREE_BYTES`; measured uploads archive + on-disk cost; inode preflight; post-capture `--stage-check`; fail-closed on unknown capacity/permissions/filesystem/inodes | **Implemented, locally tested** (103 passed / 3 skipped; live failure injection, measured tiny-file tar and peak) — see `M10_2A_COMPLETION_REPORT.md` |
 | ↳ **M10.2b** | `scripts/systemd/pos-backup.service` + `.timer` templates, install/remove/diagnosis docs | **Assets prepared, not enabled, not tested** — blocked on M10-01 (RPO) and a systemd Linux host |
 | ↳ **M10.2c** | Weekly/monthly promotion contract (§ 7.1) | **Designed, not implemented** — blocked on M10-04 (retention/disk budget) |
 | **M10.3** | Offsite destination, WAN-return upload queue, backlog-age warnings, status/API/admin visibility | Airlines-mode test: stop the destination, create two archives, restore it, both upload; backlog warning appears after the threshold |
