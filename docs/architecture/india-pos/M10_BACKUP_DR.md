@@ -189,7 +189,7 @@ creates a verified set; `EXISTING_STOPPED`/`EXISTING_VOLUME` abort; only `ABSENT
 Docker error, invalid Compose config or ambiguous output is `UNKNOWN` and aborts.
 There is no plaintext SQL fallback anywhere.
 
-### 6.1 Disk-space preflight (M10.2a — implemented, locally tested)
+### 6.1 Disk-space preflight (M10.2a.1 — implemented, locally tested)
 
 `scripts/backup-preflight.sh` runs inside `scripts/backup-create.sh` **before the
 lock, before `pg_dump`, before any staging file or Docker call other than a
@@ -200,33 +200,74 @@ when:
 | Check | How | Refusal |
 |-------|-----|---------|
 | Destination creatable and writable | `mkdir -p` + a probe file that is removed | `cannot create backup destination` / `not writable` |
+| Staging directory exists and is writable | `BACKUP_STAGING_DIR` must exist; a probe file is written there | `staging directory does not exist` / `staging directory is not writable` |
 | Free space known | `df -Pk` on staging and destination | `cannot determine free space` |
 | Same filesystem | `stat -c %d` on both | `different filesystems` |
-| Existing archives | newest **verified** set found by trying `backup-set.py verify` newest-first | refuses only if `df`/`stat` fail; unverified leftovers are ignored and left in place |
+| Uploads size known | `du -sb` of the host uploads dir; missing dir = unknown, never zero | `uploads directory is missing` / `cannot determine uploads size` |
+| Existing archives listable | `find` over `daily/`; the newest **verified** set is reported, never used for capacity | `cannot list existing backups` |
 | Database size known | `pg_database_size(current_database())` via `docker exec`, read-only | `cannot determine database size` |
 | Reserve known | `BACKUP_MIN_FREE_BYTES` (env → config file → 512 MiB) | `malformed BACKUP_MIN_FREE_BYTES` |
 
-Capacity estimate, deliberately conservative and with **no assumed compression
-ratio**:
+**Peak storage of the current implementation.** `backup-create.sh` keeps these
+files in one staging directory (`BACKUP_STAGING_DIR`, default the backup root)
+on the same filesystem as the destination:
+
+| Stage | Files present in staging |
+|-------|--------------------------|
+| after `pg_dump` + uploads | `payload/pg_dump.custom` + `payload/uploads` = D + U |
+| after `tar` | + `<archive>.plain.tar` = D + U |
+| during `age` | + `<archive>.tar.enc` being written = D + U |
+| after `rm` of the plain tar | payload + ciphertext, then config staged and encrypted |
+
+The three copies are all present when `age` finishes, so the worst case of the
+current lifecycle is `3 x (D + U)` plus configuration artifacts, hashes, the
+sidecar manifest and tar headers. The file lifecycle was kept as it is (no
+streaming refactor): every duplication exists for verification and for the
+rule that plaintext is never published, and was not traded away to lower the
+estimate.
 
 ```
-estimate = 2 x (database bytes + uploads bytes) + 1 MiB
+D_est    = pg_database_size + 25% margin
+estimate = 3 x (D_est + U) + 2 MiB
 usable   = available bytes - reserve
 safe     = usable >= estimate
 ```
 
-Factor 2 because the plaintext payload tar (staging) and the encrypted archive
-(`daily/`) exist at the same time; the live database size is the upper bound for
-the uncompressed dump; 1 MiB covers the separately encrypted `config.env`.
-The check is two-stage: a cheap lower bound from the newest verified archive plus
-the uploads refuses before any Docker call, then the real database size refines
-it. Output (stdout) is `available`, `estimated`, `reserve`, `newest verified`,
-`safe yes|no`; it prints no secret, key or identity material.
+* `D_est`: `pg_database_size()` is the on-disk database footprint. `pg_dump -Fc`
+  compresses, so in practice the dump is far smaller (live measurement:
+  23,836,351 B database → 461,557 B compressed, 543,233 B with `-Z 0`). The 25%
+  margin covers per-object headers, catalogs and poorly compressible data. It is
+  a **deliberate margin, not a proven mathematical upper bound**.
+* `U`: `du -sb` of the uploads directory as the app container exposes it.
+* `2 MiB`: `MANIFEST.json`, the sidecar, checksums, `config.env` plus its
+  plaintext tar and ciphertext, and tar headers.
+* **No compression ratio is assumed anywhere.**
+
+Two-stage refusal, in this order:
+
+1. **Uploads-only floor** `3 x U + 2 MiB`, before any Docker call. Uploads must
+   exist three times at peak whatever the database turns out to be, so if even
+   that cannot fit the run is refused without asking the database.
+2. **Full estimate** with the live database size.
+
+The previous formula (`2 x (D + U) + 1 MiB`) understated the peak by one copy.
+It also used the newest encrypted archive as an early lower bound, which is not
+a bound: `age` output is smaller than the plaintext tar, and the archive of an
+older database says nothing about the next dump. Both are corrected; the newest
+verified set is now only reported and never participates in the decision.
+
+Output (stdout) is `backup root`, `staging fs dev`, `available`, `database`,
+`uploads`, `estimated`, `reserve`, `newest verified`, `safe yes|no`; it prints no
+secret, key or identity material.
 
 A refused run leaves **no lock, no staging dir, no artifact, no pruning** and does
 not touch the newest verified archive. Changing the reserve is a config change
 (`BACKUP_MIN_FREE_BYTES` in `config.env`), documented in
 `config.env.local.example`.
+
+Evidence (see `M10_2A_COMPLETION_REPORT.md`): the peak the real
+`backup-create.sh` + real `age` reached on a measured run was 3.0 x (D + U),
+below the printed estimate and above what the old 2x formula allowed.
 
 ### 6.2 systemd schedule (M10.2b — assets prepared, NOT enabled)
 
@@ -254,14 +295,39 @@ systemctl enable --now pos-backup.timer    # the service has no [Install]: never
 Diagnosis and observability: `systemctl list-timers pos-backup.timer`,
 `systemctl status pos-backup.service`, `systemctl --failed`,
 `journalctl -u pos-backup.service -n 100 --no-pager` (stdout/stderr are journal
-only), plus the existing `backup-status` API/admin card for staleness. The last
-run's archive path is written to `tmp/backup-last-run.json` by `--result-file`.
+only, so no log file has to be rotated), plus the existing `backup-status`
+API/admin card for staleness. The unit passes no `--result-file`: the result of a
+scheduled run is the verified five-file set in `backups/daily/` and the journal.
 
 Remove: `systemctl disable --now pos-backup.timer` then delete both unit files
 and `systemctl daemon-reload`. `/etc/default` is not used.
 
+**Provisioning audit (what the service account needs before enable — M10.2b).**
+Checked in the repository; to be executed and recorded on the real host:
+
+| Requirement | Why | How to verify |
+|-------------|-----|---------------|
+| `pos-backup` user/group exists, no login shell needed | `User=` | `id pos-backup` |
+| Member of the `docker` group (or equivalent socket access) | `docker exec` for `pg_database_size`, `pg_dump`, `pg_restore --list`, uploads `tar` | `sudo -u pos-backup docker ps` |
+| Read access to `config.env` (`AGE_PUBLIC_KEY`, `BACKUP_*`) | recipient + reserve | `sudo -u pos-backup test -r <repo>/config.env` |
+| Read access to `back/uploads` | payload source | `sudo -u pos-backup du -sb <repo>/back/uploads` |
+| Owns/`rwx` on the backup root **and** the staging dir | lock, `.staging-*`, `daily/` | `sudo -u pos-backup touch <backup_root>/.probe` |
+| WorkingDirectory readable by the account | relative `scripts/…` paths are not used, but the repo tree is read | `sudo -u pos-backup test -r <repo>/scripts/backup-create.sh` |
+| No `--result-file` needed | avoid a dependency on a repo `tmp/` the account may not own | unit has none |
+| `TimeoutStartSec=2h` covers a large dump on slow storage | oneshot killed otherwise | review against real dump time |
+| `Requires=/After=docker.service` present | database must be up | `systemctl cat pos-backup.service` |
+| Journald retains the run | `journalctl` evidence | `journalctl -u pos-backup.service` after the first manual run |
+| **No private age identity on this host** | compromise of the backup host must not decrypt backups | `grep -R "AGE-SECRET-KEY" <repo>` returns nothing; identity lives off-host (M10-03) |
+
+The service account must be operationally provisioned and one run executed
+**manually** (`sudo systemctl start pos-backup.service`) with its journal reviewed
+before the timer is enabled. `pos-backup.timer` stays disabled until M10-01 is
+approved and a real systemd host exists.
+
 **Not tested:** systemd execution of these units (no systemd Linux host available;
 Docker Desktop Linux containers only) — *Not tested*, no runtime acceptance claimed.
+The same applies to the provisioning table above: it is a repository-side audit,
+not a host acceptance.
 
 
 ---
@@ -314,8 +380,9 @@ shared verifier as retention (`back/app/backup_set.py`) and the CLI wrapper
    misconfigured retention value.
 7. **Configuration:** `BACKUP_RETENTION_WEEKLY`, `BACKUP_RETENTION_MONTHLY`
    (defaults 8/12), explicit and documented; activation requires M10-04.
-8. **Disk space:** promotion reuses the M10.2a preflight (estimate includes a
-   destination copy) instead of a second capacity check.
+8. **Disk space:** promotion must extend the M10.2a preflight estimate with the
+   destination copy it writes (the current estimate covers the create path only,
+   where staging and destination are the same filesystem).
 
 ---
 

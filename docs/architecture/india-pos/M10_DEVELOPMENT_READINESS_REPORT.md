@@ -154,6 +154,22 @@ not the restaurant server), clean-host restore (M10.4b), CI.
 * Any automated CI run for any M10 commit.
 * `age` on a real Linux host / the production target (container evidence only).
 
+### 4.7 Peak-storage measurement and disk-full injection (M10.2a.1)
+
+The capacity model is now `3 × (dump estimate + uploads) + 2 MiB`. It was not
+accepted on arithmetic alone:
+
+| Evidence | Result |
+|----------|--------|
+| Real `backup-create.sh` + real `age`, 8 MiB dump + 4 MiB uploads, staging measured after each encryption | peak **37,776,909 B** = exactly 3.0 × (D + U); new estimate 46,137,344 B covers it; the old 2× formula would have allowed only 26,214,400 B |
+| Real `pg_dump` measurement against the live stack | dump is 0.019 × `pg_database_size` compressed, 0.023 × uncompressed, against a 1.25 × margin |
+| Real ENOSPC: 24 MiB tmpfs, database reports 3 MiB but `pg_dump` writes 9 MiB | preflight `safe yes`, then `age … no space left on device`, exit 1, **no lock, no staging, nothing published** |
+| Impossible reserve through the full create path | refused before any Docker call: no lock, no staging, no artifact, `docker` never invoked |
+
+Scripts: `tmp/peak-evidence.sh`, `tmp/disk-full-evidence.sh`,
+`tmp/refusal-evidence.sh`, `tmp/dump-size-evidence.sh` (all git-ignored).
+Details in `M10_2A_COMPLETION_REPORT.md` § 6.
+
 ---
 
 ## 5. CI: blocked, with an administrator checklist
@@ -181,7 +197,7 @@ permission, branch protection requiring `India POS CI`).
 
 | Item | State | Why it matters |
 |------|-------|----------------|
-| M10.2a disk preflight | **Implemented, locally tested** (2026-12-14, `M10_2A_COMPLETION_REPORT.md`) | A run that cannot fit now fails before the lock and the dump; see § 6.1 |
+| M10.2a disk preflight | **Implemented, locally tested** (2026-12-14; corrected in M10.2a.1, `M10_2A_COMPLETION_REPORT.md`) | A run that cannot fit now fails before the lock and the dump; see § 6.1 |
 | M10.2b systemd schedule | **Assets prepared, not enabled, not tested** | Backups are still manual/deploy-triggered; activation waits for M10-01 |
 | M10.2c weekly/monthly promotion | **Designed, not implemented** | No month-scale history until M10-04 approves retention and disk budget |
 | M10.3 offsite copy / WAN-return | **Not implemented** | A single disk still holds both the data and its backups |
@@ -194,24 +210,34 @@ budget.
 
 ### 6.1 M10.2 status and remaining dependencies
 
-1. **M10.2a — done, locally tested.** `scripts/backup-preflight.sh` is called by
-   `scripts/backup-create.sh` before the lock, the dump, staging and any Docker
-   call other than a read-only `pg_database_size()`. Fail-closed on unknown
-   capacity, permissions or filesystem; two-stage estimate
-   (`2 × (database + uploads) + 1 MiB`); reserve from `BACKUP_MIN_FREE_BYTES`
-   (env → `config.env` → 512 MiB); report is `available`/`estimated`/`reserve`/
+1. **M10.2a — done, locally tested; capacity model corrected in M10.2a.1.**
+   `scripts/backup-preflight.sh` is called by `scripts/backup-create.sh` before
+   the lock, the dump, staging and any Docker call other than a read-only
+   `pg_database_size()`. Fail-closed on unknown capacity, permissions or
+   filesystem. The peak is `3 × (dump estimate + uploads) + 2 MiB` because the
+   staged payload, the plaintext tar and the age ciphertext coexist; the dump is
+   `pg_database_size()` +25%, a deliberate margin, not a proven bound. An
+   uploads-only floor (`3 × U + 2 MiB`) refuses before the database is queried.
+   The newest verified set is reported, never used as a capacity bound. Reserve
+   from `BACKUP_MIN_FREE_BYTES` (env → `config.env` → 512 MiB). Report is
+   `staging fs dev`/`available`/`database`/`uploads`/`estimated`/`reserve`/
    `newest verified`/`safe`. Full contract and failure evidence:
    `M10_BACKUP_DR.md` § 6.1 and `M10_2A_COMPLETION_REPORT.md`.
 2. **M10.2b — assets only.** `scripts/systemd/pos-backup.service` and
    `scripts/systemd/pos-backup.timer` exist as templates; **no script installs or
    enables them** and the service has no `[Install]` section, so it can never be
-   boot-run. Install/remove/diagnosis steps are in `M10_BACKUP_DR.md` § 6.2. The
-   02:30 slot and the derived RPO are provisional until M10-01 is signed.
+   boot-run. The service no longer passes `--result-file`, so the run does not
+   depend on a repo `tmp/` the service account may not own. Install/remove/
+   diagnosis steps and the provisioning audit (service account, docker socket,
+   `config.env`, backup-root/uploads ownership, timeout, journald, no private age
+   identity on this host) are in `M10_BACKUP_DR.md` § 6.2. The 02:30 slot and the
+   derived RPO are provisional until M10-01 is signed.
 3. **M10.2c — design only.** The promotion contract (eligibility by the shared
    five-artifact verifier, atomic publish with the manifest last, destination
    re-verification, source never deleted by promotion, same/cross-filesystem
    handling, never prune the newest verified set, explicit retention values) is
-   recorded in `M10_BACKUP_DR.md` § 7.1. No promotion code exists.
+   recorded in `M10_BACKUP_DR.md` § 7.1. Promotion must extend the capacity
+   estimate with its own destination copy; no promotion code exists.
 4. **Dependencies:** customer decision M10-04 (retention/disk budget) and M10-01
    (RPO) for M10.2b/c; a real systemd Linux host for M10.2b acceptance; `age`
    installed on that host; CI restored so new scripts are gated.
