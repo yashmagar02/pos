@@ -29,8 +29,9 @@
 #      POSTGRES_CONTAINER, BACK_CONTAINER, POSTGRES_USER, POSTGRES_DB,
 #      BACKUP_RETENTION_DAILY.
 #
-# Peak staging is 3 x (dump + uploads) + 2 MiB (payload, plaintext tar and
-# ciphertext coexist); scripts/backup-preflight.sh enforces it before this runs.
+# Peak staging is 3 x dump + 2 x uploads archive + uploads on disk + 2 MiB
+# (payload, plaintext tar and ciphertext coexist); scripts/backup-preflight.sh
+# enforces it before this runs and re-checks it after the payload is staged.
 #
 # Age recipient precedence (first one that is set wins):
 #   1. BACKUP_AGE_RECIPIENT_FILE (path to a file holding the recipient)
@@ -179,10 +180,13 @@ fi
 # write, so an unsafe target leaves no lock, no artifact and no pruning behind.
 # ---------------------------------------------------------------------------
 [[ -x "$PREFLIGHT" ]] || fail "missing disk preflight: $PREFLIGHT"
-BACKUP_ROOT="$BACKUP_ROOT" BACKUP_DAILY_DIR="$DAILY_DIR" BACKUP_STAGING_DIR="$STAGING_DIR" \
-BACKUP_CONFIG_FILE="$CONFIG_FILE" \
-POSTGRES_CONTAINER="$POSTGRES_CONTAINER" POSTGRES_USER="$PG_USER" POSTGRES_DB="$PG_DB" \
-    "$PREFLIGHT" \
+run_preflight() {
+    BACKUP_ROOT="$BACKUP_ROOT" BACKUP_DAILY_DIR="$DAILY_DIR" BACKUP_STAGING_DIR="$STAGING_DIR" \
+    BACKUP_CONFIG_FILE="$CONFIG_FILE" \
+    POSTGRES_CONTAINER="$POSTGRES_CONTAINER" POSTGRES_USER="$PG_USER" POSTGRES_DB="$PG_DB" \
+        "$PREFLIGHT" "$@"
+}
+run_preflight \
     || fail "backup preflight refused: not enough space or an unsafe backup target; no dump was started"
 
 encrypt_file() {  # encrypt_file <src> <dst>
@@ -284,6 +288,11 @@ EOF
 # 4. Payload tar + encrypt (plaintext tar removed immediately)
 # ---------------------------------------------------------------------------
 echo "[4/7] payload archive"
+# The uploads tree can change after the preflight measured it. Re-check with the
+# payload that really exists: the plaintext tar and the ciphertext still need
+# room on top of it, and growth must not silently invalidate the estimate.
+run_preflight --stage-check "$STAGE/payload" \
+    || fail "backup preflight refused after capture: the payload outgrew the estimate; nothing was published"
 tar -C "$STAGE/payload" -cf "$STAGE/$ARCHIVE_ENC.plain.tar" pg_dump.custom uploads MANIFEST.json
 tar -tf "$STAGE/$ARCHIVE_ENC.plain.tar" > /dev/null || fail "payload tar is not readable"
 PAYLOAD_PLAIN_SHA="$(sha256_of "$STAGE/$ARCHIVE_ENC.plain.tar")"

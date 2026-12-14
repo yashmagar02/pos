@@ -80,8 +80,9 @@ fi
 cp "$src" "$out"
 # M10.2a.1: sample the staging directory while payload, plaintext tar and the
 # ciphertext all exist (backup-create.sh removes the plain tar right after this).
+# Appended: age also encrypts the config later, so the caller takes the maximum.
 if [ -n "${STUB_PEAK_LOG:-}" ]; then
-  du -sb "$(dirname "$out")" | awk '{print $1}' > "$STUB_PEAK_LOG"
+  du -s --block-size=1 "$(dirname "$out")" | awk '{print $1}' >> "$STUB_PEAK_LOG"
 fi
 """
 
@@ -1423,6 +1424,24 @@ def _du(path: Path) -> int:
     return int(done.stdout.split()[0])
 
 
+def _disk_bytes(path: Path) -> int:
+    done = subprocess.run(
+        ["du", "-s", "--block-size=1", str(path)], capture_output=True, text=True, check=True
+    )
+    return int(done.stdout.split()[0])
+
+
+def _tar_bytes(path: Path) -> int:
+    done = subprocess.run(
+        ["tar", "-C", str(path.parent), "-cf", "-", path.name], capture_output=True, check=True
+    )
+    return len(done.stdout)
+
+
+def _peak(path: Path) -> int:
+    return max(int(line) for line in path.read_text(encoding="utf-8").split())
+
+
 def test_preflight_refuses_a_large_database_before_the_dump(workspace) -> None:
     """No previous archive, a database far larger than the disk: refuse, no dump."""
     env = dict(workspace.env)
@@ -1456,7 +1475,12 @@ def test_preflight_estimates_three_coexisting_copies_plus_allowance(workspace) -
     db = 2 << 20
     result = _preflight(workspace, STUB_DB_BYTES=str(db))
     assert result.returncode == 0, result.stderr
-    expected = 3 * (db + db * 25 // 100 + _du(uploads)) + (2 << 20)
+    expected = (
+        3 * (db + db * 25 // 100)
+        + 2 * _tar_bytes(uploads)
+        + _disk_bytes(uploads)
+        + (2 << 20)
+    )
     assert _estimated(result.stdout) == expected
 
 
@@ -1472,7 +1496,7 @@ def test_preflight_estimate_covers_the_measured_staging_peak(workspace) -> None:
     env["STUB_PEAK_LOG"] = str(peak_log)
     result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
     assert result.returncode == 0, result.stderr
-    peak = int(peak_log.read_text(encoding="utf-8").strip())
+    peak = _peak(peak_log)
     estimate = _estimated(result.stdout)
     assert peak >= 2 * (len(dump) + _du(uploads))  # the copies really coexist
     assert peak <= estimate  # the preflight refuses a disk smaller than that peak
@@ -1525,3 +1549,192 @@ def test_create_stages_where_the_preflight_checked(workspace) -> None:
     assert list(staging.glob(".staging-*")) == []  # cleaned up
     assert not list(workspace.root.glob(".staging-*"))  # nothing leaked to the root
     assert len(_archives(workspace.root)) == 1
+# ---------------------------------------------------------------------------
+# M10.2a.2 uploads archive overhead, inodes and post-capture re-check
+# ---------------------------------------------------------------------------
+
+DF_LOW_INODES_STUB = """#!/usr/bin/env bash
+case "$*" in
+  *-Pi*) echo "Filesystem Inodes IUsed IFree IUse% Mounted on"
+        echo "/dev/x 1000 990 10 99% /" ;;
+  *) exec /usr/bin/df "$@" ;;
+esac
+"""
+
+DF_NO_INODE_DATA_STUB = """#!/usr/bin/env bash
+case "$*" in
+  *-Pi*) echo "Filesystem Inodes IUsed IFree IUse% Mounted on"
+        echo "C: - - - - /c" ;;
+  *) exec /usr/bin/df "$@" ;;
+esac
+"""
+
+# Real df for the two preflight reads, a nearly full disk for the post-capture
+# re-check: exactly the "uploads grew after the preflight" race.
+DF_TIGHT_AFTER_PREFLIGHT_STUB = """#!/usr/bin/env bash
+case "$*" in
+  *-Pi*) exec /usr/bin/df "$@" ;;
+esac
+n=0
+if [ -f "$DF_COUNTER" ]; then n="$(cat "$DF_COUNTER")"; fi
+n=$(( n + 1 ))
+printf '%s\\n' "$n" > "$DF_COUNTER"
+if [ "$n" -le 2 ]; then exec /usr/bin/df "$@"; fi
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "/dev/x 1000000 999000 1000 99% /"
+"""
+
+TAR_WRITE_FAILURE_STUB = """#!/usr/bin/env bash
+case "$*" in
+  *"-cf -"*) exec /usr/bin/tar "$@" ;;
+  *) echo "tar: write error: No space left on device" >&2; exit 1 ;;
+esac
+"""
+
+
+def _entries(path: Path) -> int:
+    return len(list(path.rglob("*")))
+
+
+def _reported_entries(stdout: str) -> int:
+    for line in stdout.splitlines():
+        if line.startswith("preflight: uploads "):
+            return int(line.split()[9])
+    raise AssertionError(f"no uploads line in output:\n{stdout}")
+
+
+def _tiny_tree(uploads: Path, count: int, folder: str = "tiny") -> Path:
+    folder_path = uploads / folder
+    folder_path.mkdir()
+    for index in range(count):
+        (folder_path / f"f{index}.bin").write_bytes(b"x")
+    return folder_path
+
+
+def _expected_estimate(db: int, uploads: Path) -> int:
+    return (
+        3 * (db + db * 25 // 100)
+        + 2 * _tar_bytes(uploads)
+        + _disk_bytes(uploads)
+        + (2 << 20)
+    )
+
+
+def test_preflight_counts_archive_overhead_for_many_tiny_files(workspace) -> None:
+    uploads = Path(workspace.env["BACKUP_UPLOADS_DIR"])
+    _tiny_tree(uploads, 2000)
+    db = 1 << 20
+    result = _preflight(workspace, STUB_DB_BYTES=str(db))
+    assert result.returncode == 0, result.stderr
+    assert _estimated(result.stdout) == _expected_estimate(db, uploads)
+    # 512-byte header + 512-byte block per tiny file: real bytes `du -sb` cannot see.
+    assert _tar_bytes(uploads) > _du(uploads) + 2000 * 512
+    old_model = 3 * (db + db * 25 // 100 + _du(uploads)) + (2 << 20)
+    assert _estimated(result.stdout) > old_model
+
+
+def test_preflight_reports_the_entry_count_it_checked_for_inodes(workspace) -> None:
+    uploads = Path(workspace.env["BACKUP_UPLOADS_DIR"])
+    nested = uploads / "a" / "b" / "c"
+    nested.mkdir(parents=True)
+    (nested / "empty.bin").write_bytes(b"")
+    (uploads / "empty-dir").mkdir()
+    (uploads / "nested-file.bin").write_bytes(b"n")
+    result = _preflight(workspace)
+    assert result.returncode == 0, result.stderr
+    assert _reported_entries(result.stdout) == _entries(uploads)
+    assert _tar_bytes(uploads) > sum(p.stat().st_size for p in uploads.rglob("*") if p.is_file())
+
+
+def test_preflight_estimate_covers_a_many_tiny_files_peak(workspace) -> None:
+    """Tar headers are counted twice (plaintext tar + ciphertext), so the peak fits."""
+    uploads = Path(workspace.env["BACKUP_UPLOADS_DIR"])
+    _tiny_tree(uploads, 1500)
+    dump = b"PGDMP" + b"x" * (2 << 20)
+    Path(workspace.env["STUB_DUMP"]).write_bytes(dump)
+    peak_log = workspace.tmp / "peak.txt"
+    env = dict(workspace.env)
+    env["STUB_DB_BYTES"] = str(len(dump))
+    env["STUB_PEAK_LOG"] = str(peak_log)
+    result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+    assert result.returncode == 0, result.stderr
+    peak = _peak(peak_log)
+    estimate = _estimated(result.stdout)
+    assert peak > 3 * len(dump)  # payload + plaintext tar + ciphertext
+    assert peak <= estimate
+    check = _verify(workspace, str(_archives(workspace.root)[0]))
+    assert check.returncode == 0, check.stdout + check.stderr
+
+
+def test_preflight_estimate_covers_a_mixed_large_and_small_tree(workspace) -> None:
+    uploads = Path(workspace.env["BACKUP_UPLOADS_DIR"])
+    (uploads / "large.bin").write_bytes(b"L" * (2 << 20))
+    _tiny_tree(uploads, 300, folder="many")
+    dump = b"PGDMP" + b"x" * (1 << 20)
+    Path(workspace.env["STUB_DUMP"]).write_bytes(dump)
+    peak_log = workspace.tmp / "peak.txt"
+    env = dict(workspace.env)
+    env["STUB_DB_BYTES"] = str(len(dump))
+    env["STUB_PEAK_LOG"] = str(peak_log)
+    result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+    assert result.returncode == 0, result.stderr
+    estimate = _estimated(result.stdout)
+    assert estimate >= _expected_estimate(len(dump), uploads)
+    assert _peak(peak_log) <= estimate
+
+
+def test_preflight_refuses_when_free_inodes_are_insufficient(workspace) -> None:
+    uploads = Path(workspace.env["BACKUP_UPLOADS_DIR"])
+    for index in range(40):
+        (uploads / f"i{index}.bin").write_bytes(b"x")
+    _stub(workspace.tmp / "bin" / "df", DF_LOW_INODES_STUB)
+    result = _preflight(workspace)
+    assert result.returncode != 0
+    assert "insufficient free inodes" in result.stderr
+    assert not list(workspace.root.glob(".staging-*"))
+
+
+def test_preflight_fails_closed_when_inode_count_is_unknown(workspace) -> None:
+    _stub(workspace.tmp / "bin" / "df", DF_NO_INODE_DATA_STUB)
+    result = _preflight(workspace)
+    assert result.returncode != 0
+    assert "cannot determine free inodes" in result.stderr
+
+
+def test_preflight_fails_closed_when_the_archive_cannot_be_measured(workspace) -> None:
+    _stub(workspace.tmp / "bin" / "tar", "#!/usr/bin/env bash\nexit 1\n")
+    result = _preflight(workspace)
+    assert result.returncode != 0
+    assert "cannot measure the uploads archive" in result.stderr
+
+
+def test_create_refuses_when_the_payload_outgrows_the_preflight(workspace) -> None:
+    """Uploads can change between measurement and capture: re-check, publish nothing."""
+    daily = workspace.root / "daily"
+    seeded = _write_complete_set(daily, "pos-backup-testhost-20240101T000000Z")
+    before = {path.name: path.read_bytes() for path in daily.iterdir()}
+    _stub(workspace.tmp / "bin" / "df", DF_TIGHT_AFTER_PREFLIGHT_STUB)
+    env = dict(workspace.env)
+    env["DF_COUNTER"] = str(workspace.tmp / "df-count.txt")
+    result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+    assert result.returncode != 0
+    assert "staged payload no longer fits" in result.stderr
+    assert "outgrew the estimate" in result.stderr
+    assert not (workspace.root / ".lock").exists()
+    assert not list(workspace.root.glob(".staging-*"))
+    assert _archives(workspace.root) == [seeded]
+    assert {path.name: path.read_bytes() for path in daily.iterdir()} == before
+
+
+def test_create_write_failure_publishes_nothing_and_keeps_the_verified_set(workspace) -> None:
+    daily = workspace.root / "daily"
+    seeded = _write_complete_set(daily, "pos-backup-testhost-20240101T000000Z")
+    before = {path.name: path.read_bytes() for path in daily.iterdir()}
+    _stub(workspace.tmp / "bin" / "tar", TAR_WRITE_FAILURE_STUB)
+    result = _create(workspace)
+    assert result.returncode != 0
+    assert "No space left on device" in result.stderr or "tar" in result.stderr
+    assert not (workspace.root / ".lock").exists()
+    assert not list(workspace.root.glob(".staging-*"))
+    assert _archives(workspace.root) == [seeded]
+    assert {path.name: path.read_bytes() for path in daily.iterdir()} == before
