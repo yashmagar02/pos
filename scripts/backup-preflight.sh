@@ -1,20 +1,32 @@
 #!/usr/bin/env bash
-# M10.2a - refuse to start a backup that cannot fit or is not safe to write.
+# M10.2a.1 - refuse to start a backup that cannot fit or is not safe to write.
 #
 # Runs before the lock, before pg_dump and before any staging file is created.
 # Read-only against the database: the only Docker call is pg_database_size().
 #
-# Capacity estimate (deliberately conservative, no compression ratio assumed):
-#   peak = 2 x (database size + uploads bytes) + 1 MiB config allowance
-# The plaintext payload tar (in staging) and the encrypted archive (in daily/)
-# exist at the same time, hence the factor of 2. The live database size is the
-# upper bound for the uncompressed dump staging. The operator reserve is added
-# on top and must remain free after the operation.
+# Peak storage of scripts/backup-create.sh, in staging order (everything below
+# lives in one staging directory, on one filesystem with the destination):
+#   1. payload/pg_dump.custom + payload/uploads          D + U
+#   2. + <archive>.plain.tar  (tar of the payload)        D + U
+#   3. + <archive>.tar.enc    (age output of that tar)    D + U
+#   4. plain tar removed; payload + ciphertext remain, config staged (K)
+# The three copies coexist just before step 4, so the worst case is
+#   3 x (D + U) + K
+# plus the published set that a successful run leaves in the destination.
+#
+# D is taken from pg_database_size(current_database()) with a 25% margin. That
+# size is the on-disk database footprint; `pg_dump -Fc` output is compressed, so
+# in practice it is smaller, and the margin covers per-object headers and poor
+# compressibility. It is a deliberate margin, NOT a proven upper bound.
+# U is `du -sb` of the host uploads directory. K is 2 MiB for MANIFEST.json,
+# the sidecar, the checksums, config.env plus its plain tar and ciphertext, and
+# tar headers. No compression ratio is assumed anywhere.
 #
 # Env:
 #   BACKUP_ROOT            backup root (default <repo>/backups)
 #   BACKUP_DAILY_DIR       destination dir (default $BACKUP_ROOT/daily)
-#   BACKUP_STAGING_DIR     staging parent (default $BACKUP_ROOT)
+#   BACKUP_STAGING_DIR     staging parent (default $BACKUP_ROOT; must match
+#                          the directory backup-create.sh creates .staging-* in)
 #   BACKUP_UPLOADS_DIR     host uploads dir (default <repo>/back/uploads)
 #   BACKUP_MIN_FREE_BYTES  reserve kept free (env, else config.env, default 512 MiB)
 #   BACKUP_CONFIG_FILE     config file read for the reserve
@@ -39,7 +51,9 @@ POSTGRES_CONTAINER="${POSTGRES_CONTAINER:-pos-postgres}"
 PG_USER="${POSTGRES_USER:-pos}"
 PG_DB="${POSTGRES_DB:-pos}"
 DEFAULT_RESERVE=536870912
-CONFIG_ALLOWANCE=1048576
+CONFIG_ALLOWANCE=2097152   # 2 MiB: manifest, sidecar, checksums, config copies, tar headers
+DUMP_MARGIN_PCT=25         # pg_database_size margin for dump headers/poor compression
+PEAK_FACTOR=3              # payload + plaintext tar + ciphertext coexist
 
 refuse() {
     echo "PREFLIGHT REFUSED: $*" >&2
@@ -49,7 +63,7 @@ refuse() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --help|-h) sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --help|-h) sed -n '2,44p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) refuse "unknown argument: $1" ;;
     esac
 done
@@ -77,14 +91,21 @@ fi
 [[ "$RESERVE" =~ ^[0-9]+$ ]] || refuse "malformed BACKUP_MIN_FREE_BYTES from $RESERVE_SOURCE: expected bytes"
 
 # ---------------------------------------------------------------------------
-# 1-2. Destination exists/can be created and is writable by this operator.
+# 1-2. Destination and staging exist/can be created and are writable by this
+# operator. The staging root is the directory backup-create.sh puts .staging-*
+# in, so it is probed separately from the destination.
 # ---------------------------------------------------------------------------
 mkdir -p "$DAILY_DIR" 2>/dev/null || refuse "cannot create backup destination: $DAILY_DIR"
-PROBE="$DAILY_DIR/.preflight-probe.$$"
-cleanup_probe() { rm -f "$PROBE"; }
+if [[ ! -d "$STAGING_DIR" ]]; then
+    refuse "staging directory does not exist: $STAGING_DIR"
+fi
+PROBE_DEST="$DAILY_DIR/.preflight-probe.$$"
+PROBE_STAGE="$STAGING_DIR/.preflight-probe.$$"
+cleanup_probe() { rm -f "$PROBE_DEST" "$PROBE_STAGE"; }
 trap cleanup_probe EXIT INT TERM
-( : > "$PROBE" ) 2>/dev/null || refuse "backup destination is not writable: $DAILY_DIR"
-rm -f "$PROBE"
+( : > "$PROBE_DEST" ) 2>/dev/null || refuse "backup destination is not writable: $DAILY_DIR"
+( : > "$PROBE_STAGE" ) 2>/dev/null || refuse "backup staging directory is not writable: $STAGING_DIR"
+rm -f "$PROBE_DEST" "$PROBE_STAGE"
 trap - EXIT INT TERM
 
 # ---------------------------------------------------------------------------
@@ -116,14 +137,45 @@ DEV_DEST="$(device_id "$DAILY_DIR")" || refuse "cannot determine filesystem of d
     || refuse "staging ($STAGING_DIR) and destination ($DAILY_DIR) are on different filesystems"
 
 # ---------------------------------------------------------------------------
-# 5. Existing verified backups stay untouched. Unverified leftovers from older
-# failed runs are ignored (retention never counts or deletes them); the newest
-# verified set is reported and never touched by this preflight.
+# 5. Uploads. Missing or unreadable is unknown, not zero: the create path copies
+# whatever the app container exposes, and a wrong zero would understate the peak.
+# ---------------------------------------------------------------------------
+[[ -d "$UPLOADS_DIR" ]] \
+    || refuse "uploads directory is missing (set BACKUP_UPLOADS_DIR or start the stack): $UPLOADS_DIR"
+UPLOADS_BYTES="$(du -sb "$UPLOADS_DIR" 2>/dev/null | awk 'NR==1 {print $1}')" \
+    || refuse "cannot determine uploads size: $UPLOADS_DIR"
+[[ "$UPLOADS_BYTES" =~ ^[0-9]+$ ]] || refuse "unexpected uploads size result for $UPLOADS_DIR: refusing to guess"
+
+# Sound pre-Docker floor: the uploads must be staged PEAK_FACTOR times whatever
+# the database turns out to be, so if even that cannot fit, refuse now.
+FLOOR=$(( UPLOADS_BYTES * PEAK_FACTOR + CONFIG_ALLOWANCE ))
+if [[ $(( AVAILABLE - RESERVE )) -lt "$FLOOR" ]]; then
+    echo "preflight: available        ${AVAILABLE} B"
+    echo "preflight: estimated        at least ${FLOOR} B (uploads only, database size not queried)"
+    echo "preflight: reserve          ${RESERVE} B ($RESERVE_SOURCE)"
+    echo "preflight: safe             no"
+    refuse "insufficient free space on $DAILY_DIR: available ${AVAILABLE} B, uploads-only floor ${FLOOR} B, reserve ${RESERVE} B"
+fi
+
+# ---------------------------------------------------------------------------
+# 6. Database size (read-only). Unknown or non-numeric fails closed.
+# ---------------------------------------------------------------------------
+DB_BYTES="$(docker exec "$POSTGRES_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tA \
+    -c 'SELECT pg_database_size(current_database())' 2>/dev/null)" \
+    || refuse "cannot determine database size (docker/psql unavailable)"
+DB_BYTES="$(printf '%s' "$DB_BYTES" | tr -d '[:space:]')"
+[[ "$DB_BYTES" =~ ^[0-9]+$ ]] || refuse "unexpected database size result: refusing to guess"
+DUMP_BYTES=$(( DB_BYTES + DB_BYTES * DUMP_MARGIN_PCT / 100 ))
+
+# ---------------------------------------------------------------------------
+# 7. Existing verified backups are reported and left untouched. Unverified
+# leftovers from older failed runs are ignored (retention never counts or
+# deletes them); they are not used for capacity, because an encrypted archive
+# says nothing reliable about the next dump size.
 # ---------------------------------------------------------------------------
 LIST="$(find "$DAILY_DIR" -maxdepth 1 -name 'pos-backup-*.tar.enc' -printf '%T@ %p\n' 2>/dev/null)" \
     || refuse "cannot list existing backups in $DAILY_DIR"
 NEWEST=""
-LAST_BYTES=0
 while IFS= read -r candidate; do
     [[ -n "$candidate" ]] || continue
     if "$PYTHON_BIN" "$SET_TOOL" verify "$candidate" >/dev/null 2>&1; then
@@ -137,30 +189,7 @@ elif [[ -n "$LIST" ]]; then
     echo "preflight: warning: existing archives fail verification; no verified set to protect" >&2
 fi
 
-UPLOADS_BYTES=0
-if [[ -d "$UPLOADS_DIR" ]]; then
-    UPLOADS_BYTES="$(du -sb "$UPLOADS_DIR" 2>/dev/null | awk 'NR==1 {print $1}')"
-    [[ "$UPLOADS_BYTES" =~ ^[0-9]+$ ]] || refuse "cannot determine uploads size: $UPLOADS_DIR"
-fi
-
-# Cheap lower bound first: if even this cannot fit, refuse before any Docker call.
-LOWER=$(( (LAST_BYTES + UPLOADS_BYTES) * 2 + CONFIG_ALLOWANCE ))
-if [[ $(( AVAILABLE - RESERVE )) -lt "$LOWER" ]]; then
-    echo "preflight: available        ${AVAILABLE} B"
-    echo "preflight: estimated        at least ${LOWER} B (measured files only, database size not queried)"
-    echo "preflight: reserve          ${RESERVE} B ($RESERVE_SOURCE)"
-    echo "preflight: safe             no"
-    refuse "insufficient free space on $DAILY_DIR: available ${AVAILABLE} B, lower-bound estimate ${LOWER} B, reserve ${RESERVE} B"
-fi
-
-# Database size (read-only). Unknown or non-numeric fails closed.
-DB_BYTES="$(docker exec "$POSTGRES_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tA \
-    -c 'SELECT pg_database_size(current_database())' 2>/dev/null)" \
-    || refuse "cannot determine database size (docker/psql unavailable)"
-DB_BYTES="$(printf '%s' "$DB_BYTES" | tr -d '[:space:]')"
-[[ "$DB_BYTES" =~ ^[0-9]+$ ]] || refuse "unexpected database size result: refusing to guess"
-
-ESTIMATE=$(( (DB_BYTES + UPLOADS_BYTES) * 2 + CONFIG_ALLOWANCE ))
+ESTIMATE=$(( PEAK_FACTOR * (DUMP_BYTES + UPLOADS_BYTES) + CONFIG_ALLOWANCE ))
 USABLE=$(( AVAILABLE - RESERVE ))
 SAFE="yes"
 [[ "$USABLE" -lt "$ESTIMATE" ]] && SAFE="no"
@@ -168,7 +197,9 @@ SAFE="yes"
 echo "preflight: backup root      $BACKUP_ROOT"
 echo "preflight: staging fs dev   $DEV_STAGING (destination $DEV_DEST)"
 echo "preflight: available        ${AVAILABLE} B"
-echo "preflight: estimated        ${ESTIMATE} B (database ${DB_BYTES} B + uploads ${UPLOADS_BYTES} B, x2 peak, + ${CONFIG_ALLOWANCE} B config)"
+echo "preflight: database         ${DB_BYTES} B (dump estimate ${DUMP_BYTES} B, +${DUMP_MARGIN_PCT}% margin)"
+echo "preflight: uploads          ${UPLOADS_BYTES} B"
+echo "preflight: estimated        ${ESTIMATE} B (${PEAK_FACTOR} x (dump + uploads) + ${CONFIG_ALLOWANCE} B)"
 echo "preflight: reserve          ${RESERVE} B ($RESERVE_SOURCE)"
 if [[ -n "$NEWEST" ]]; then
     echo "preflight: newest verified  $(basename "$NEWEST") (${LAST_BYTES} B, left untouched)"

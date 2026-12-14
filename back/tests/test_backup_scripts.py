@@ -78,6 +78,11 @@ if [ "${AGE_STRICT:-0}" -eq 1 ]; then
   esac
 fi
 cp "$src" "$out"
+# M10.2a.1: sample the staging directory while payload, plaintext tar and the
+# ciphertext all exist (backup-create.sh removes the plain tar right after this).
+if [ -n "${STUB_PEAK_LOG:-}" ]; then
+  du -sb "$(dirname "$out")" | awk '{print $1}' > "$STUB_PEAK_LOG"
+fi
 """
 
 GUARD_CREATE_STUB = """#!/usr/bin/env bash
@@ -1401,3 +1406,122 @@ def test_update_and_deploy_paths_reach_the_preflight() -> None:
     update = (REPO / "scripts" / "update-backup.sh").read_text(encoding="utf-8")
     assert '"$CREATE"' in deploy
     assert '"$DEPLOY_BACKUP"' in update
+# ---------------------------------------------------------------------------
+# M10.2a.1 peak-storage correction (3 x (dump + uploads) + 2 MiB)
+# ---------------------------------------------------------------------------
+
+
+def _estimated(stdout: str) -> int:
+    for line in stdout.splitlines():
+        if line.startswith("preflight: estimated "):
+            return int(line.split()[2])
+    raise AssertionError(f"no preflight estimate in output:\n{stdout}")
+
+
+def _du(path: Path) -> int:
+    done = subprocess.run(["du", "-sb", str(path)], capture_output=True, text=True, check=True)
+    return int(done.stdout.split()[0])
+
+
+def test_preflight_refuses_a_large_database_before_the_dump(workspace) -> None:
+    """No previous archive, a database far larger than the disk: refuse, no dump."""
+    env = dict(workspace.env)
+    env["STUB_DB_BYTES"] = str(10**12)
+    result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+    assert result.returncode != 0
+    assert "insufficient free space" in result.stderr
+    log = Path(env["STUB_LOG"]).read_text(encoding="utf-8")
+    assert "pg_database_size" in log  # the read-only size query is allowed
+    assert "pg_dump" not in log  # the dump is not
+    assert _archives(workspace.root) == []
+    assert not (workspace.root / ".lock").exists()
+
+
+def test_preflight_does_not_trust_a_small_previous_archive(workspace) -> None:
+    """An encrypted archive size is not a bound on the next dump (it compresses)."""
+    daily = workspace.root / "daily"
+    seeded = _write_complete_set(
+        daily, "pos-backup-testhost-20240101T000000Z", payload=b"tiny"
+    )
+    result = _preflight(workspace, STUB_DB_BYTES=str(10**12))
+    assert result.returncode != 0
+    assert "insufficient free space" in result.stderr
+    assert _du(seeded) < 10**6  # the archive really is small
+    assert seeded.exists() and seeded.parent == daily  # and it was left alone
+
+
+def test_preflight_estimates_three_coexisting_copies_plus_allowance(workspace) -> None:
+    uploads = Path(workspace.env["BACKUP_UPLOADS_DIR"])
+    (uploads / "big.bin").write_bytes(b"u" * (3 << 20))
+    db = 2 << 20
+    result = _preflight(workspace, STUB_DB_BYTES=str(db))
+    assert result.returncode == 0, result.stderr
+    expected = 3 * (db + db * 25 // 100 + _du(uploads)) + (2 << 20)
+    assert _estimated(result.stdout) == expected
+
+
+def test_preflight_estimate_covers_the_measured_staging_peak(workspace) -> None:
+    """The estimate must exceed the real peak of payload + plaintext tar + ciphertext."""
+    uploads = Path(workspace.env["BACKUP_UPLOADS_DIR"])
+    (uploads / "big.bin").write_bytes(b"u" * (1 << 20))
+    dump = b"PGDMP" + b"x" * (4 << 20)
+    Path(workspace.env["STUB_DUMP"]).write_bytes(dump)
+    peak_log = workspace.tmp / "peak.txt"
+    env = dict(workspace.env)
+    env["STUB_DB_BYTES"] = str(len(dump))
+    env["STUB_PEAK_LOG"] = str(peak_log)
+    result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+    assert result.returncode == 0, result.stderr
+    peak = int(peak_log.read_text(encoding="utf-8").strip())
+    estimate = _estimated(result.stdout)
+    assert peak >= 2 * (len(dump) + _du(uploads))  # the copies really coexist
+    assert peak <= estimate  # the preflight refuses a disk smaller than that peak
+    assert len(_archives(workspace.root)) == 1
+
+
+def test_preflight_refuses_an_unwritable_staging_directory(workspace) -> None:
+    proc = Path("/proc/1")
+    if not proc.is_dir():
+        pytest.skip("/proc/1 is not available to simulate an unwritable directory")
+    result = _preflight(workspace, BACKUP_STAGING_DIR=str(proc))
+    assert result.returncode != 0
+    assert "staging directory is not writable" in result.stderr
+
+
+def test_preflight_refuses_a_missing_staging_directory(workspace) -> None:
+    result = _preflight(workspace, BACKUP_STAGING_DIR=str(workspace.tmp / "nope"))
+    assert result.returncode != 0
+    assert "staging directory does not exist" in result.stderr
+
+
+def test_preflight_refuses_a_missing_uploads_directory(workspace) -> None:
+    result = _preflight(workspace, BACKUP_UPLOADS_DIR=str(workspace.tmp / "no-uploads"))
+    assert result.returncode != 0
+    assert "uploads directory is missing" in result.stderr
+
+
+def test_preflight_fails_closed_when_uploads_size_is_unknown(workspace) -> None:
+    _stub(workspace.tmp / "bin" / "du", "#!/usr/bin/env bash\nexit 1\n")
+    result = _preflight(workspace)
+    assert result.returncode != 0
+    assert "cannot determine uploads size" in result.stderr
+
+
+def test_preflight_fails_closed_when_staging_stat_fails(workspace) -> None:
+    _stub(workspace.tmp / "bin" / "stat", "#!/usr/bin/env bash\nexit 1\n")
+    result = _preflight(workspace)
+    assert result.returncode != 0
+    assert "cannot determine filesystem" in result.stderr
+
+
+def test_create_stages_where_the_preflight_checked(workspace) -> None:
+    """A custom staging dir is used for real, not just checked by the preflight."""
+    staging = workspace.tmp / "staging"
+    staging.mkdir()
+    env = dict(workspace.env)
+    env["BACKUP_STAGING_DIR"] = str(staging)
+    result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+    assert result.returncode == 0, result.stderr
+    assert list(staging.glob(".staging-*")) == []  # cleaned up
+    assert not list(workspace.root.glob(".staging-*"))  # nothing leaked to the root
+    assert len(_archives(workspace.root)) == 1

@@ -14,7 +14,10 @@ Type=oneshot
 # the DR doc). The user must be able to run docker and to own backups/.
 User=__POS_BACKUP_USER__
 WorkingDirectory=__POS_REPO__
-ExecStart=/usr/bin/env bash __POS_REPO__/scripts/backup-create.sh --result-file __POS_REPO__/tmp/backup-last-run.json
+ExecStart=/usr/bin/env bash __POS_REPO__/scripts/backup-create.sh
+# No --result-file: anything written under the repo's tmp/ would depend on a
+# directory the service user cannot be assumed to own. The run's result is the
+# verified five-file set in backups/daily/ plus the journal output below.
 # Disk-space preflight, encryption preflight and the atomic .lock all run inside
 # backup-create.sh: a second overlapping run is refused, it never queues.
 TimeoutStartSec=2h

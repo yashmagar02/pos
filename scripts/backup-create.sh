@@ -23,10 +23,14 @@
 #   --result-file  JSON {archive,sidecar,config,sha256} of this exact run
 #   --keep         daily archives to retain (default 14)
 #
-# Env: BACKUP_ROOT, BACKUP_CONFIG_FILE, BACKUP_ENCRYPTION=auto|age|gpg,
+# Env: BACKUP_ROOT, BACKUP_STAGING_DIR, BACKUP_CONFIG_FILE,
+#      BACKUP_ENCRYPTION=auto|age|gpg,
 #      AGE_PUBLIC_KEY, BACKUP_AGE_RECIPIENT_FILE, BACKUP_GPG_RECIPIENT,
 #      POSTGRES_CONTAINER, BACK_CONTAINER, POSTGRES_USER, POSTGRES_DB,
 #      BACKUP_RETENTION_DAILY.
+#
+# Peak staging is 3 x (dump + uploads) + 2 MiB (payload, plaintext tar and
+# ciphertext coexist); scripts/backup-preflight.sh enforces it before this runs.
 #
 # Age recipient precedence (first one that is set wins):
 #   1. BACKUP_AGE_RECIPIENT_FILE (path to a file holding the recipient)
@@ -48,6 +52,7 @@ PERMISSIONS_LIB="$SCRIPT_DIR/backup-permissions.sh"
 
 BACKUP_ROOT="${BACKUP_ROOT:-$REPO_ROOT/backups}"
 DAILY_DIR="$BACKUP_ROOT/daily"
+STAGING_DIR="${BACKUP_STAGING_DIR:-$BACKUP_ROOT}"
 POSTGRES_CONTAINER="${POSTGRES_CONTAINER:-pos-postgres}"
 BACK_CONTAINER="${BACK_CONTAINER:-pos-back}"
 PG_USER="${POSTGRES_USER:-pos}"
@@ -174,7 +179,8 @@ fi
 # write, so an unsafe target leaves no lock, no artifact and no pruning behind.
 # ---------------------------------------------------------------------------
 [[ -x "$PREFLIGHT" ]] || fail "missing disk preflight: $PREFLIGHT"
-BACKUP_ROOT="$BACKUP_ROOT" BACKUP_DAILY_DIR="$DAILY_DIR" BACKUP_CONFIG_FILE="$CONFIG_FILE" \
+BACKUP_ROOT="$BACKUP_ROOT" BACKUP_DAILY_DIR="$DAILY_DIR" BACKUP_STAGING_DIR="$STAGING_DIR" \
+BACKUP_CONFIG_FILE="$CONFIG_FILE" \
 POSTGRES_CONTAINER="$POSTGRES_CONTAINER" POSTGRES_USER="$PG_USER" POSTGRES_DB="$PG_DB" \
     "$PREFLIGHT" \
     || fail "backup preflight refused: not enough space or an unsafe backup target; no dump was started"
@@ -206,7 +212,7 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     fail "another backup is running (lock: $LOCK_DIR). If it is stale: rm -rf '$LOCK_DIR'"
 fi
 
-STAGE="$(mktemp -d "$BACKUP_ROOT/.staging-XXXXXX")"
+STAGE="$(mktemp -d "$STAGING_DIR/.staging-XXXXXX")"
 cleanup() { rm -rf "$STAGE"; rmdir "$LOCK_DIR" 2>/dev/null || true; }
 trap cleanup EXIT
 
