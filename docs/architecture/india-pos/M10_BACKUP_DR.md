@@ -10,7 +10,10 @@ Docker state detection; explicit age-recipient configuration; recorded-commit
 drill. Evidence: `M10_1_1_COMPLETION_REPORT.md`, `M10_1_2_COMPLETION_REPORT.md`,
 `M10_1_3_COMPLETION_REPORT.md`, `M10_1_4_COMPLETION_REPORT.md`.
 A clean-host restore drill, offsite upload and weekly/monthly promotion are **not**
-implemented (M10.2/M10.3/M10.4b).
+implemented (M10.3/M10.4b/M10.2c).
+**M10.2a (2026-12-14):** disk-space preflight before lock/dump/staging, in the
+canonical path; systemd unit templates prepared but **not enabled**; weekly/monthly
+promotion designed, **not implemented**. Evidence: `M10_2A_COMPLETION_REPORT.md`.
 **Branch:** `india-pos-development`
 **Depends on:** M7 (LAN deployment), M9 (offline queue semantics)
 **Feeds:** M11 (security review), M12 (pilot packaging)
@@ -186,6 +189,81 @@ creates a verified set; `EXISTING_STOPPED`/`EXISTING_VOLUME` abort; only `ABSENT
 Docker error, invalid Compose config or ambiguous output is `UNKNOWN` and aborts.
 There is no plaintext SQL fallback anywhere.
 
+### 6.1 Disk-space preflight (M10.2a — implemented, locally tested)
+
+`scripts/backup-preflight.sh` runs inside `scripts/backup-create.sh` **before the
+lock, before `pg_dump`, before any staging file or Docker call other than a
+read-only size query**, so every path that creates a backup (deploy, update,
+schedule) inherits it. It refuses — exit 1, message on stderr, nothing written —
+when:
+
+| Check | How | Refusal |
+|-------|-----|---------|
+| Destination creatable and writable | `mkdir -p` + a probe file that is removed | `cannot create backup destination` / `not writable` |
+| Free space known | `df -Pk` on staging and destination | `cannot determine free space` |
+| Same filesystem | `stat -c %d` on both | `different filesystems` |
+| Existing archives | newest **verified** set found by trying `backup-set.py verify` newest-first | refuses only if `df`/`stat` fail; unverified leftovers are ignored and left in place |
+| Database size known | `pg_database_size(current_database())` via `docker exec`, read-only | `cannot determine database size` |
+| Reserve known | `BACKUP_MIN_FREE_BYTES` (env → config file → 512 MiB) | `malformed BACKUP_MIN_FREE_BYTES` |
+
+Capacity estimate, deliberately conservative and with **no assumed compression
+ratio**:
+
+```
+estimate = 2 x (database bytes + uploads bytes) + 1 MiB
+usable   = available bytes - reserve
+safe     = usable >= estimate
+```
+
+Factor 2 because the plaintext payload tar (staging) and the encrypted archive
+(`daily/`) exist at the same time; the live database size is the upper bound for
+the uncompressed dump; 1 MiB covers the separately encrypted `config.env`.
+The check is two-stage: a cheap lower bound from the newest verified archive plus
+the uploads refuses before any Docker call, then the real database size refines
+it. Output (stdout) is `available`, `estimated`, `reserve`, `newest verified`,
+`safe yes|no`; it prints no secret, key or identity material.
+
+A refused run leaves **no lock, no staging dir, no artifact, no pruning** and does
+not touch the newest verified archive. Changing the reserve is a config change
+(`BACKUP_MIN_FREE_BYTES` in `config.env`), documented in
+`config.env.local.example`.
+
+### 6.2 systemd schedule (M10.2b — assets prepared, NOT enabled)
+
+`scripts/systemd/pos-backup.service` (Type=oneshot) and
+`scripts/systemd/pos-backup.timer` (02:30 host-local, `RandomizedDelaySec=600`,
+`Persistent=true`) exist as templates. **Nothing in this repository installs or
+enables them**, there is no installer script to run by accident, and the
+schedule time is provisional: it must match the RPO the customer approves as
+M10-01. Retention numbers stay provisional until M10-04.
+
+Duplicate runs: `backup-create.sh` takes the atomic `.lock` directory, so an
+overlapping timer/manual/deploy run is refused rather than queued. No `flock`
+dependency is added.
+
+Install (operator, on the Linux host, after M10-01/M10-04 are approved):
+
+```bash
+sed -e "s|__POS_REPO__|$PWD|g" -e "s|__POS_BACKUP_USER__|pos-backup|g" \
+  scripts/systemd/pos-backup.service > /etc/systemd/system/pos-backup.service
+install -m 0644 scripts/systemd/pos-backup.timer /etc/systemd/system/pos-backup.timer
+systemctl daemon-reload
+systemctl enable --now pos-backup.timer    # the service has no [Install]: never boot-run
+```
+
+Diagnosis and observability: `systemctl list-timers pos-backup.timer`,
+`systemctl status pos-backup.service`, `systemctl --failed`,
+`journalctl -u pos-backup.service -n 100 --no-pager` (stdout/stderr are journal
+only), plus the existing `backup-status` API/admin card for staleness. The last
+run's archive path is written to `tmp/backup-last-run.json` by `--result-file`.
+
+Remove: `systemctl disable --now pos-backup.timer` then delete both unit files
+and `systemctl daemon-reload`. `/etc/default` is not used.
+
+**Not tested:** systemd execution of these units (no systemd Linux host available;
+Docker Desktop Linux containers only) — *Not tested*, no runtime acceptance claimed.
+
+
 ---
 
 ## 7. Retention and offsite copy
@@ -205,8 +283,39 @@ There is no plaintext SQL fallback anywhere.
   endpoint, or an operator-mounted path). When the WAN is down the archive waits
   in `pending-upload/`; a backlog older than 3 days is a warning in the status
   endpoint and the admin UI, not a silent queue.
-* **Disk-full guard:** the backup job checks free space before writing and fails
-  loudly; a partial archive is deleted, never promoted.
+* **Disk-full guard (M10.2a, implemented):** `scripts/backup-preflight.sh` (§ 6.1)
+  refuses a run that cannot fit before the lock and the dump; the last verified
+  archive is never at risk from an out-of-space run.
+
+### 7.1 Weekly/monthly promotion design (M10.2c — designed, not implemented)
+
+Not built yet; the contract below is what M10.2c must implement, using the same
+shared verifier as retention (`back/app/backup_set.py`) and the CLI wrapper
+`scripts/backup-set.py verify`. Retention numbers stay provisional until M10-04.
+
+1. **Eligibility:** only a set that `verify_set` calls complete (all five
+   artifacts, checksums consistent, sidecar describes the archive) may be
+   promoted. An incomplete or unverified set is reported, never copied.
+2. **Selection:** the newest eligible daily set of the ISO week/month that has no
+   `weekly/`/`monthly/` successor yet. Idempotent: re-running the same day
+   promotes nothing twice.
+3. **Atomic publish:** copy the five artifacts into the tier directory under a
+   temporary base name, verify the **destination** with `backup-set.py verify`,
+   then publish the sidecar/manifest last and rename into the final base name.
+   A half-copied set never carries a valid manifest, so it is never counted.
+4. **Source preservation:** the daily copy is deleted only by normal daily
+   retention, never because a promotion was attempted; a failed promotion leaves
+   the daily set untouched.
+5. **Same vs cross filesystem:** `stat -c %d` on source and destination. Same
+   device: rename/copy into `.staging-*` then rename. Different device: copy,
+   `fsync`-equivalent flush via `sync` on the staged files, verify, then rename —
+   no partial set is ever renamed into place.
+6. **Never prune the newest verified set of any tier**, including under a
+   misconfigured retention value.
+7. **Configuration:** `BACKUP_RETENTION_WEEKLY`, `BACKUP_RETENTION_MONTHLY`
+   (defaults 8/12), explicit and documented; activation requires M10-04.
+8. **Disk space:** promotion reuses the M10.2a preflight (estimate includes a
+   destination copy) instead of a second capacity check.
 
 ---
 
@@ -285,6 +394,9 @@ Status reads the sidecar files, not a new table - **no migration in M10**.
 | **M10.1.3** | `update-local.sh` moved to the canonical encrypted path (no plaintext fallback); Docker state detection includes stopped containers and data volumes; Linux UID acceptance test | Update aborts before checkout on any backup failure; ambiguous DB state fails closed |
 | **M10.1.4** | `AGE_PUBLIC_KEY` in `config.env` is the authoritative recipient; explicit `UNKNOWN` Docker state model; exact archive path returned by `--result-file`; `scripts/update-backup.sh`; non-Linux/host runtime acceptance against the live Compose service | Malformed/missing key fails before work; every Docker error aborts; no legacy SQL is ever created |
 | **M10.2** | Disk-space preflight and safe full-disk behaviour (refuse a run that cannot fit, no partial archive), backup schedule/timer install doc, weekly and monthly retention promotion with verification | A run that cannot fit fails loudly and leaves the last good archive; scheduled runs are installed and observable; promotion keeps the newest verified archive per tier |
+| ↳ **M10.2a** | `scripts/backup-preflight.sh` in the canonical create path; reserve configurable via `BACKUP_MIN_FREE_BYTES`; two-stage estimate; fail-closed on unknown capacity/permissions/filesystem | **Implemented, locally tested** (84 passed / 3 skipped; live failure injection) — see `M10_2A_COMPLETION_REPORT.md` |
+| ↳ **M10.2b** | `scripts/systemd/pos-backup.service` + `.timer` templates, install/remove/diagnosis docs | **Assets prepared, not enabled, not tested** — blocked on M10-01 (RPO) and a systemd Linux host |
+| ↳ **M10.2c** | Weekly/monthly promotion contract (§ 7.1) | **Designed, not implemented** — blocked on M10-04 (retention/disk budget) |
 | **M10.3** | Offsite destination, WAN-return upload queue, backlog-age warnings, status/API/admin visibility | Airlines-mode test: stop the destination, create two archives, restore it, both upload; backlog warning appears after the threshold |
 | **M10.4a** | `scripts/backup-restore-drill.sh`, `M10_RESTORE_RUNBOOK.md`, one executed drill on the local stack, measured timings and Linux permission evidence — **delivered** (see `M10_DRILL_REPORT.md`) | Drill restores into a scratch DB, matches manifest counts and a closed-day total, starts the backend, and is recorded with duration |
 | **M10.4b** | Clean-host drill at the pilot site: fresh checkout, images, config, login, measured RTO | Same evidence on a machine with no prior data |

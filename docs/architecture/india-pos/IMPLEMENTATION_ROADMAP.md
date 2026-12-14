@@ -315,9 +315,14 @@ there is no plaintext SQL fallback, Linux `2750`/`0640` access is enforced for t
 backend UID, and one isolated restore drill has passed locally (normal + full
 verify, recorded-commit backend, separate PostgreSQL 18 restore, exact counts,
 sequences, closed-day financial match, uploads over HTTP, reconciled timings).
-Still open: disk preflight/scheduling/weekly+monthly promotion (M10.2), offsite
-queue (M10.3), and the clean-host drill (M10.4b). Production stays blocked until
-M10.4b and the automated regression gates are demonstrated.
+Still open: scheduled backups and weekly/monthly promotion (M10.2b/c — unit
+templates exist but nothing is enabled; promotion is designed only), offsite
+queue (M10.3), and the clean-host drill (M10.4b). **M10.2a (2026-12-14):** a
+disk-space preflight (`scripts/backup-preflight.sh`) now runs in the canonical
+create path before the lock, dump and staging, and fails closed on unknown
+capacity, permissions or filesystem — see `M10_2A_COMPLETION_REPORT.md`.
+Production stays blocked until M10.4b and the automated regression gates are
+demonstrated.
 
 | Field | Content |
 |-------|---------|

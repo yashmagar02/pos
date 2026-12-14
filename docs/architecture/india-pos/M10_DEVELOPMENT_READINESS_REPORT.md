@@ -177,27 +177,40 @@ branch protection requiring `India POS CI`).
 
 | Item | State | Why it matters |
 |------|-------|----------------|
-| M10.2 disk preflight, systemd timer, weekly/monthly promotion | **Not implemented** | Without a schedule, backups are manual-only; without promotion there is no month-scale history |
+| M10.2a disk preflight | **Implemented, locally tested** (2026-12-14, `M10_2A_COMPLETION_REPORT.md`) | A run that cannot fit now fails before the lock and the dump; see § 6.1 |
+| M10.2b systemd schedule | **Assets prepared, not enabled, not tested** | Backups are still manual/deploy-triggered; activation waits for M10-01 |
+| M10.2c weekly/monthly promotion | **Designed, not implemented** | No month-scale history until M10-04 approves retention and disk budget |
 | M10.3 offsite copy / WAN-return | **Not implemented** | A single disk still holds both the data and its backups |
 | M10.4b clean-host drill | **Not implemented** | The only restore evidence is same-host, warm-image |
 
 Retention values **14 daily / 8 weekly / 12 monthly remain provisional** pending
-customer decision M10-04.
+customer decision M10-04. The M10.2a preflight reserve default (512 MiB) is the
+same kind of provisional value: it is configurable, not a customer-approved
+budget.
 
-### 6.1 M10.2 plan and dependencies (planning only)
+### 6.1 M10.2 status and remaining dependencies
 
-1. `scripts/backup-preflight.sh`: free-space and writability check on the backup
-   root; refuse to start (and surface the reason in `local_backup`/capabilities)
-   below a configurable floor.
-2. `systemd/pos-backup.service` + `.timer`: daily run of `backup-create.sh`,
-   `OnFailure` to a journal/log hook; installer enables it.
-3. Promotion: after a verified daily run, copy the newest verified set into
-   `weekly/` (ISO week key) and `monthly/` (YYYY-MM), with the same
-   complete-set rule and the same policy script.
-4. Retain 14/8/12 **only after** M10-04 is decided; make the numbers one config
-   value, not three literals.
-5. Dependencies: customer decision M10-04, Linux host (systemd present),
-   `age` installed, CI restored so the new scripts are gated.
+1. **M10.2a — done, locally tested.** `scripts/backup-preflight.sh` is called by
+   `scripts/backup-create.sh` before the lock, the dump, staging and any Docker
+   call other than a read-only `pg_database_size()`. Fail-closed on unknown
+   capacity, permissions or filesystem; two-stage estimate
+   (`2 × (database + uploads) + 1 MiB`); reserve from `BACKUP_MIN_FREE_BYTES`
+   (env → `config.env` → 512 MiB); report is `available`/`estimated`/`reserve`/
+   `newest verified`/`safe`. Full contract and failure evidence:
+   `M10_BACKUP_DR.md` § 6.1 and `M10_2A_COMPLETION_REPORT.md`.
+2. **M10.2b — assets only.** `scripts/systemd/pos-backup.service` and
+   `scripts/systemd/pos-backup.timer` exist as templates; **no script installs or
+   enables them** and the service has no `[Install]` section, so it can never be
+   boot-run. Install/remove/diagnosis steps are in `M10_BACKUP_DR.md` § 6.2. The
+   02:30 slot and the derived RPO are provisional until M10-01 is signed.
+3. **M10.2c — design only.** The promotion contract (eligibility by the shared
+   five-artifact verifier, atomic publish with the manifest last, destination
+   re-verification, source never deleted by promotion, same/cross-filesystem
+   handling, never prune the newest verified set, explicit retention values) is
+   recorded in `M10_BACKUP_DR.md` § 7.1. No promotion code exists.
+4. **Dependencies:** customer decision M10-04 (retention/disk budget) and M10-01
+   (RPO) for M10.2b/c; a real systemd Linux host for M10.2b acceptance; `age`
+   installed on that host; CI restored so new scripts are gated.
 
 ---
 
@@ -208,7 +221,9 @@ customer decision M10-04.
 Blocking items:
 
 1. CI gate unavailable (Section 5).
-2. M10.2 scheduling/promotion not implemented.
+2. M10.2b scheduling not enabled (M10-01 pending) and M10.2c promotion not
+   implemented (M10-04 pending); M10.2a alone does not provide scheduled backups
+   or month-scale history.
 3. M10.3 offsite copy not implemented.
 4. M10.4b clean-host restore not performed.
 5. `age` has been exercised only in a container, not on the production target host.
