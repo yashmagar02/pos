@@ -69,11 +69,14 @@ On the host that runs the drill:
 
 * `bash`, `docker` (with the images `postgres:18-alpine3.23` and `pos-back:latest`
   available), `tar`, `sha256sum`, `curl`, `python3` (or `python`),
-* the repository checkout whose commit matches the backup manifest (the first
-  compatibility check; a mismatch is reported, not silently corrected),
+* the repository checkout **containing the commit recorded in the backup
+  manifest** (the drill creates a detached worktree at that commit and builds the
+  backend from it; if the commit is unavailable the drill fails rather than
+  testing the current checkout),
 * the backup root with the five published files of one run,
-* the **operator private key**: an age identity (`BACKUP_AGE_IDENTITY_FILE`) or
-  the GnuPG secret key in an ambient/extra keyring (`GNUPGHOME`).
+* the **operator private key**: an age identity (`BACKUP_AGE_IDENTITY_FILE`,
+  default `$HOME/.pos-backup/age-identity.txt`) or the GnuPG secret key in an
+  ambient/extra keyring (`GNUPGHOME`).
 
 The private key must not be on the server that creates backups and must not live
 inside the repository. The drill refuses key material found under the repo root.
@@ -109,6 +112,13 @@ Environment: `BACKUP_ROOT`, `DRILL_POSTGRES_IMAGE`, `DRILL_BACK_IMAGE`,
 
 Exit code is `0` only when every required stage passed. Any failure exits
 non-zero, prints the failed stage, and removes the scratch resources.
+
+The final timing block lists `preflight`, `source-build`, `provisioning`,
+`decrypt`, `db-restore`, `uploads`, `config`, `startup`, `other` and `total`, with
+a reconciliation line. `source-build` includes building the backend image from the
+recorded commit. The original 2026-12-11 run used the current `back/` checkout and
+its totals did not reconcile; see `M10_DRILL_REPORT.md` §13 for the dated
+correction.
 
 ### What each stage does
 

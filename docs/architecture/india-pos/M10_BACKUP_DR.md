@@ -1,11 +1,16 @@
 # M10 - Backup and Disaster Recovery: Implementation Plan
 
-**Status:** Partially implemented.
+**Status:** Partially implemented and hardened through M10.1.4.
 **M10.1.1 (2026-12-11):** backup creation, verification, daily retention, honest
-capability reporting and the fail-closed demo-reset guard are implemented and
-tested — see `M10_1_1_COMPLETION_REPORT.md` for the exact evidence. A real
-restore drill, offsite upload and weekly/monthly promotion are **not** implemented
-(M10.2/M10.4).
+capability reporting and the fail-closed demo-reset guard.
+**M10.1.2/M10.1.3/M10.1.4 (2026-12-14):** one shared five-artifact verifier used
+by the API, pruning and CLI; complete-set retention eligibility; Linux
+2750/0640 policy; canonical encrypted pre-deploy/update backups with fail-closed
+Docker state detection; explicit age-recipient configuration; recorded-commit
+drill. Evidence: `M10_1_1_COMPLETION_REPORT.md`, `M10_1_2_COMPLETION_REPORT.md`,
+`M10_1_3_COMPLETION_REPORT.md`, `M10_1_4_COMPLETION_REPORT.md`.
+A clean-host restore drill, offsite upload and weekly/monthly promotion are **not**
+implemented (M10.2/M10.3/M10.4b).
 **Branch:** `india-pos-development`
 **Depends on:** M7 (LAN deployment), M9 (offline queue semantics)
 **Feeds:** M11 (security review), M12 (pilot packaging)
@@ -101,13 +106,24 @@ pos-backup-<host>-<YYYYMMDDTHHMMSSZ>.manifest.json    # external sidecar, publis
 * **Encryption:** `age` or GnuPG only. No OpenSSL fallback and no unencrypted
   archive exists in the code path at all. If the method or recipient is
   unavailable the run fails **before** publishing anything.
-  `BACKUP_ENCRYPTION=auto|age|gpg`, recipients from
-  `BACKUP_AGE_RECIPIENT_FILE` (default `<backup_root>/age-recipient.txt`) or
-  `BACKUP_GPG_RECIPIENT`.
-* **Key custody:** recipient public key lives on the server; the private key
-  never does. An operator holds it offline (and a second copy in the
-  restaurant's safe / password manager). Losing the key means losing every
-  backup - this is stated in the runbook, and the key is included in the drill.
+  `BACKUP_ENCRYPTION=auto|age|gpg`. The age recipient is resolved in this order
+  (first set wins) and read with `sed`, never by sourcing the config:
+  `BACKUP_AGE_RECIPIENT_FILE` → `AGE_PUBLIC_KEY` (environment) →
+  `AGE_PUBLIC_KEY` in `config.env` → the legacy `<backup_root>/age-recipient.txt`.
+  A malformed `age1...` value aborts. `AGE_PUBLIC_KEY` in `config.env` is the
+  documented contract; GnuPG uses `BACKUP_GPG_RECIPIENT`.
+* **Key custody:** the recipient public key lives on the server; the private key
+  never does. `scripts/backup-verify.sh --full` reads
+  `BACKUP_AGE_IDENTITY_FILE` (default `$HOME/.pos-backup/age-identity.txt`,
+  outside the repository and the backup root). The operator holds the private
+  key offline (and a second copy in the restaurant's safe / password manager).
+  Losing the key means losing every backup - this is stated in the runbook, and
+  the key is included in the drill.
+* **Verification:** the complete-set rule is defined once in
+  `back/app/backup_set.py` (stdlib only, no decryption, incremental hashing) and
+  used by the API status, the pruning step and `scripts/backup-set.py`. A set is
+  complete only when all five artifacts exist and agree: payload, payload
+  `.sha256`, encrypted config, config `.sha256`, and the sidecar manifest.
 * **Checksum:** SHA-256 of each encrypted artifact in its `.sha256` file and in
   the sidecar, verified before any decryption. `plain_sha256` binds the
   decrypted tar, so a swapped archive with a matching outer file cannot pass.
@@ -124,16 +140,20 @@ pos-backup-<host>-<YYYYMMDDTHHMMSSZ>.manifest.json    # external sidecar, publis
 
 | Item | Value |
 |------|-------|
-| Host backup root | `<repo>/backups` (created `0700` by `install-local.sh` and `scripts/deploy-amvara9.sh`; git-ignored) |
+| Host backup root | `<repo>/backups` (git-ignored). Linux policy: operator-owned, group = backend GID (`DOCKER_GID`), directories `2750` setgid, artifacts `0640`. Applied by `install-local.sh`, `scripts/backup-create.sh`, `scripts/deploy-backup.sh` and `scripts/update-backup.sh` via `scripts/backup-permissions.sh`; staging stays `0700` |
 | Container path | `/backups`, mounted **read-only** from `./backups` on the `back` service |
 | API env | `BACKUP_ROOT=/backups` |
 | Creation | host only (`scripts/backup-create.sh`), never from an HTTP request |
-| Public key / recipient | `<backup_root>/age-recipient.txt` or `BACKUP_GPG_RECIPIENT` |
-| Private key | operator-side only: `BACKUP_AGE_IDENTITY_FILE` (default `<backup_root>/age-identity.txt`, must not exist on the server) or a gpg secret key |
+| Public key / recipient | `AGE_PUBLIC_KEY` in `config.env` (or `BACKUP_AGE_RECIPIENT_FILE` / legacy `<backup_root>/age-recipient.txt`), or `BACKUP_GPG_RECIPIENT` |
+| Private key | operator-side only: `BACKUP_AGE_IDENTITY_FILE` (default `$HOME/.pos-backup/age-identity.txt`, outside the repository and the backup root) or a gpg secret key |
 | Runtime config source | `BACKUP_CONFIG_FILE` (default `<repo>/config.env`); missing file fails the run |
 
+### 5.1 Host path, container path, keys
+
 The API container cannot write backups, cannot read the private key, and only
-needs the sidecar + archive bytes to answer `local_backup`.
+needs the sidecar + archive bytes to answer `local_backup`. This was exercised
+with the real service identity (`1000:1000`) on a Linux filesystem
+(`M10_1_2_COMPLETION_REPORT.md` §4) and against the live Compose service.
 
 The demo-reset guard (`scripts/reset-demo-data-on-server.sh`) uses normal
 verification by default (no key on the server); `BACKUP_GUARD_FULL=1` makes it
@@ -157,15 +177,25 @@ Mechanism: a single idempotent shell script (`scripts/backup-create.sh` +
 `docker exec pos-postgres pg_dump` so the client version always matches the
 server (PostgreSQL 18) and no extra image is built. No long-running HTTP task.
 
+**Pre-deploy/update path (M10.1.2/M10.1.4).** `scripts/deploy-backup.sh` (used by
+`scripts/deploy-amvara9.sh` and `scripts/update-backup.sh` from
+`update-local.sh`) classifies the database state as `RUNNING`,
+`EXISTING_STOPPED`, `EXISTING_VOLUME`, `ABSENT` or `UNKNOWN`. Only `RUNNING`
+creates a verified set; `EXISTING_STOPPED`/`EXISTING_VOLUME` abort; only `ABSENT`
+(after Docker/Compose positively answered) allows the virgin-install path; any
+Docker error, invalid Compose config or ambiguous output is `UNKNOWN` and aborts.
+There is no plaintext SQL fallback anywhere.
+
 ---
 
 ## 7. Retention and offsite copy
 
 * Layout: `<backup_root>/daily/`, `weekly/`, `monthly/`, `pending-upload/`.
-* **Implemented (M10.1.1):** daily tier only, keep 14 (`BACKUP_RETENTION_DAILY`).
-  Pruning lists by modification time, verifies each candidate's `.sha256` before
-  considering it, never removes the newest verified archive, and never removes
-  an archive that failed verification. A failed run never reaches pruning.
+* **Implemented (M10.1.2):** daily tier only, keep 14 (`BACKUP_RETENTION_DAILY`).
+  Pruning lists by modification time and only counts/removes **complete verified
+  sets** (the shared `backup_set.verify_set` rule: all five artifacts present and
+  consistent). It never removes the newest verified set, and a failed new run
+  never reaches pruning. Checksum-only eligibility is obsolete.
 * Deletion rule: an archive is deleted only when a **newer verified** archive of
   the same tier exists. Never delete the newest verified archive of any tier.
 * The last N archives are kept regardless of age, so a restaurant closed for a
@@ -213,11 +243,15 @@ the measured result. The drill:
 6. Restores uploads, matches count/bytes, and fetches three restored files back
    through the started backend, comparing bytes. Referenced-file presence is
    checked, and reported as a limitation when the dataset references none.
-7. Starts the backend at the archive's recorded commit against the restored DB
-   and uploads, checks `/health`, `/health/db`, a public read-only endpoint and an
-   authenticated login, and confirms startup did not change the schema.
-8. Records timings, removes all scratch resources and plaintext, and re-checks the
-   source archive hash.
+7. Builds the backend from a **detached worktree at the commit recorded in the
+   archive** (`scripts/git-worktree-at-commit.sh`, fails if that commit is
+   unavailable), starts it against the restored DB and uploads, checks
+   `/health`, `/health/db`, a public read-only endpoint and an authenticated
+   login, and confirms startup did not change the schema.
+8. Records per-stage timings (`preflight`, `source-build`, `provisioning`,
+   `decrypt`, `db-restore`, `uploads`, `config`, `startup`, `other`, `total`)
+   with a reconciliation line (categories + other = total), removes all scratch
+   resources and plaintext, and re-checks the source archive hash.
 
 **Clean-host drill (quarterly, at the pilot site) — M10.4b:** the same procedure
 on a machine with no prior data, plus the repo checkout, `config.env` restore,
@@ -247,6 +281,9 @@ Status reads the sidecar files, not a new table - **no migration in M10**.
 |-------|-------------|------------|
 | **M10.1** | `scripts/backup-create.sh` (dump + uploads + manifest + checksum, no encryption yet), `scripts/backup-verify.sh`, status endpoint, capability honesty fix | Two consecutive runs produce two parseable archives; verify fails on a truncated file; capabilities never claim a backup that does not exist |
 | **M10.1.1** | Correctness and safety patch: path visibility (`./backups:/backups:ro` + `BACKUP_ROOT`), real schema counts, age/gpg-only encryption with separately encrypted config, non-circular sidecar hashes, cwd-independent verification, incremental status hashing, fail-closed demo-reset guard, real tests | Two runs verify normal + full from any cwd; tampered/truncated/missing-sidecar archives rejected; no plaintext config in the backup root; reset blocked on any backup failure |
+| **M10.1.2** | Shared five-artifact verifier (`back/app/backup_set.py`) used by API status, pruning and CLI; complete-set retention eligibility; Linux `2750`/`0640` policy library; canonical encrypted pre-deploy backup; recorded-commit drill with timing reconciliation | Missing/corrupt artifact → `failed`; pruning never deletes the newest verified set; backend UID can read but not write; deploy never writes plaintext SQL |
+| **M10.1.3** | `update-local.sh` moved to the canonical encrypted path (no plaintext fallback); Docker state detection includes stopped containers and data volumes; Linux UID acceptance test | Update aborts before checkout on any backup failure; ambiguous DB state fails closed |
+| **M10.1.4** | `AGE_PUBLIC_KEY` in `config.env` is the authoritative recipient; explicit `UNKNOWN` Docker state model; exact archive path returned by `--result-file`; `scripts/update-backup.sh`; non-Linux/host runtime acceptance against the live Compose service | Malformed/missing key fails before work; every Docker error aborts; no legacy SQL is ever created |
 | **M10.2** | Disk-space preflight and safe full-disk behaviour (refuse a run that cannot fit, no partial archive), backup schedule/timer install doc, weekly and monthly retention promotion with verification | A run that cannot fit fails loudly and leaves the last good archive; scheduled runs are installed and observable; promotion keeps the newest verified archive per tier |
 | **M10.3** | Offsite destination, WAN-return upload queue, backlog-age warnings, status/API/admin visibility | Airlines-mode test: stop the destination, create two archives, restore it, both upload; backlog warning appears after the threshold |
 | **M10.4a** | `scripts/backup-restore-drill.sh`, `M10_RESTORE_RUNBOOK.md`, one executed drill on the local stack, measured timings and Linux permission evidence — **delivered** (see `M10_DRILL_REPORT.md`) | Drill restores into a scratch DB, matches manifest counts and a closed-day total, starts the backend, and is recorded with duration |
@@ -302,8 +339,10 @@ correctness only; it is not production readiness.
 
 | Test | Type | Asserts |
 |------|------|---------|
-| `test_backup_status.py` | pytest, tmp dirs + fake sidecars | status tolerates missing/partial/corrupt manifests; never reports a verified archive that is absent; sanitizes names |
-| `test_backup_retention.py` | pytest, tmp dirs | pruning keeps the newest verified archive per tier; refuses to delete when the new archive is unverified |
+| `test_backup_status.py` | pytest, tmp dirs + fake sidecars | status tolerates missing/partial/corrupt manifests; `available` requires the complete five-artifact set; never reports a verified archive that is absent; sanitizes names |
+| `test_backup_scripts.py` (retention matrix) | pytest + bash stubs | pruning counts only complete verified sets, keeps the newest verified set, and skips pruning after a failed run |
+| `test_backup_scripts.py` (deploy matrix) | pytest + Docker/Compose stubs | RUNNING creates and verifies; STOPPED/VOLUME abort; daemon/config/`ps`/`ps -a`/volume errors and ambiguous output are UNKNOWN and abort; virgin only on positive ABSENT |
+| `test_backup_scripts.py` (age config) | pytest + age stub | `AGE_PUBLIC_KEY` in the config selects age; missing or malformed recipient fails before work; legacy recipient file still works |
 | `backup-create.sh` self-check | shell, run in CI with a scratch DB | archive parses, manifest counts > 0, checksum matches |
 | `backup-restore-drill.sh` | manual on the local stack; fail-closed cases in `test_backup_scripts.py` | restore into a scratch DB reproduces manifest counts and a closed-day total; refuses to start Docker on a bad archive, checksum or missing key |
 | Capability honesty | pytest | `local_backup` state matches the status source of truth |

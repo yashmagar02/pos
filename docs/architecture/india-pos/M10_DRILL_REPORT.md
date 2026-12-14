@@ -279,3 +279,28 @@ recovery (M10.4b) and automated regression gates are demonstrated.
 * `back/tests/test_backup_scripts.py` — four drill tests plus a `curl` stub.
 * `M10_RESTORE_RUNBOOK.md`, this report, and re-scoped M10.2/M10.3/M10.4 in
   `M10_BACKUP_DR.md`, the roadmap and `PENDING_DECISIONS.md`.
+
+---
+
+## 13. Correction and follow-up (added 2026-12-14, after M10.1.2–M10.1.4)
+
+The §1–§12 report above is a historical record of the **2026-12-11** run and is
+kept unchanged. Later review found defects in the drill itself and the backup
+schema; this section records the corrections without rewriting that run.
+
+| Item | 2026-12-11 run (historical) | After M10.1.2–M10.1.4 |
+|------|-----------------------------|------------------------|
+| Backend source for stage G | current `back/` bind-mounted read-only, which need not match the archive | backend image **built from a detached worktree at the commit recorded in the archive**; the drill fails if that commit is unavailable |
+| Measured total | 68.348 s **did not reconcile** with its stage list (44.151 s listed) | timings categorised as `preflight`, `source-build`, `provisioning`, `decrypt`, `db-restore`, `uploads`, `config`, `startup`, `other` with a reconciliation line; the 2026-12-14 re-run totals `90.657 s` = `76.439 s` categories + `14.218 s` other |
+| Linux file modes | §7 evidence used `0700`/`0600` and was host-level | policy is `2750` dirs (setgid) / `0640` artifacts, group = backend GID; re-verified with the real service identity `1000:1000` on a Linux volume and against the live Compose service |
+| Archive verification | ad-hoc checksum checks | one shared five-artifact rule (`back/app/backup_set.py`) used by API status, pruning and CLI |
+
+The re-run (2026-12-14) used the same archive
+(`pos-backup-Hermione-20261211T115944Z.tar.enc`, sha256 `a2f18e66…13158`), recorded
+commit `587c4e54cbffb99219d050e9f832fbb55f5533a7`, built image
+`pos-drill-back:587c4e54cbff` (`sha256:9b386d95…`), restored 10/10 counts, 11/11
+sequences, `/health` 200, and three identical upload fetches. Evidence:
+`M10_1_2_COMPLETION_REPORT.md` §5.
+
+This remains **local restore evidence only**. M10.4b (clean host) is still
+outstanding, and CI is still unavailable, so this is not production readiness.
