@@ -1,0 +1,25 @@
+[Unit]
+Description=POS verified encrypted backup (M10.2b, opt-in - not enabled by this repository)
+Documentation=file:__POS_REPO__/docs/architecture/india-pos/M10_BACKUP_DR.md
+# Do not enable until the customer has approved M10-01 (RPO/schedule time) and
+# M10-04 (retention and disk budget). The 02:30 default and the 14/8/12
+# retention are provisional, not an agreed policy.
+Requires=docker.service
+After=docker.service
+ConditionPathExists=__POS_REPO__/scripts/backup-create.sh
+
+[Service]
+Type=oneshot
+# Render __POS_REPO__ and __POS_BACKUP_USER__ at install time (install steps in
+# the DR doc). The user must be able to run docker and to own backups/.
+User=__POS_BACKUP_USER__
+WorkingDirectory=__POS_REPO__
+ExecStart=/usr/bin/env bash __POS_REPO__/scripts/backup-create.sh --result-file __POS_REPO__/tmp/backup-last-run.json
+# Disk-space preflight, encryption preflight and the atomic .lock all run inside
+# backup-create.sh: a second overlapping run is refused, it never queues.
+TimeoutStartSec=2h
+# Journal only: diagnosis is journalctl -u pos-backup.service, no file to rotate.
+StandardOutput=journal
+StandardError=journal
+Nice=10
+IOSchedulingClass=idle

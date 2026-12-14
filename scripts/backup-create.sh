@@ -43,6 +43,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 MANIFEST_TOOL="$SCRIPT_DIR/backup-manifest.py"
 COUNTS_SQL="$SCRIPT_DIR/backup-manifest-counts.sql"
 SET_TOOL="$SCRIPT_DIR/backup-set.py"
+PREFLIGHT="$SCRIPT_DIR/backup-preflight.sh"
 PERMISSIONS_LIB="$SCRIPT_DIR/backup-permissions.sh"
 
 BACKUP_ROOT="${BACKUP_ROOT:-$REPO_ROOT/backups}"
@@ -167,6 +168,16 @@ age_preflight() {
 if [[ "$ENCRYPTION" == "age" ]]; then
     age_preflight
 fi
+
+# ---------------------------------------------------------------------------
+# Disk/filesystem preflight. Runs before the lock, the dump and any staging
+# write, so an unsafe target leaves no lock, no artifact and no pruning behind.
+# ---------------------------------------------------------------------------
+[[ -x "$PREFLIGHT" ]] || fail "missing disk preflight: $PREFLIGHT"
+BACKUP_ROOT="$BACKUP_ROOT" BACKUP_DAILY_DIR="$DAILY_DIR" BACKUP_CONFIG_FILE="$CONFIG_FILE" \
+POSTGRES_CONTAINER="$POSTGRES_CONTAINER" POSTGRES_USER="$PG_USER" POSTGRES_DB="$PG_DB" \
+    "$PREFLIGHT" \
+    || fail "backup preflight refused: not enough space or an unsafe backup target; no dump was started"
 
 encrypt_file() {  # encrypt_file <src> <dst>
     local src="$1" dst="$2"

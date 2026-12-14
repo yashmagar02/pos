@@ -48,6 +48,8 @@ case "$*" in
                            [ "$code" -eq 0 ] || exit "$code"
                            printf '%s\\n' "$STUB_COUNTS_JSON"; exit 0 ;;
   *psql*schema_version*)   printf '%s\\n' "${STUB_SCHEMA_VERSION:-20261210120000}"; exit 0 ;;
+  *pg_database_size*)      [ "${STUB_DB_SIZE_EXIT:-0}" -eq 0 ] || exit 1
+                           printf '%s\\n' "${STUB_DB_BYTES:-1048576}"; exit 0 ;;
   *"-C /app"*)             tar -C "$STUB_UPLOADS_PARENT" -cf - uploads; exit 0 ;;
 esac
 echo "docker stub: unhandled: $*" >&2
@@ -189,6 +191,9 @@ def workspace(tmp_path: Path) -> SimpleNamespace:
             "BACKUP_ROOT": str(root),
             "BACKUP_CONFIG_FILE": str(config),
             "BACKUP_ENCRYPTION": "age",
+            "BACKUP_MIN_FREE_BYTES": "0",
+            "BACKUP_UPLOADS_DIR": str(uploads_parent / "uploads"),
+            "STUB_DB_BYTES": "1048576",
             "BACKUP_AGE_RECIPIENT_FILE": str(root / "age-recipient.txt"),
             "BACKUP_AGE_IDENTITY_FILE": str(keys / "age-identity.txt"),
             "POSTGRES_CONTAINER": "pgstub",
@@ -1277,3 +1282,122 @@ def test_drill_reconciles_timings_against_the_total() -> None:
     assert '[[ "$CATEGORIES" -le "$MS_TOTAL" ]]' in body
     assert "MS_OTHER=$(( MS_TOTAL - CATEGORIES ))" in body
     assert "reconciliation:" in body
+# ---------------------------------------------------------------------------
+# M10.2a disk-space preflight (scripts/backup-preflight.sh)
+# ---------------------------------------------------------------------------
+
+
+def _preflight(workspace, **overrides):
+    env = dict(workspace.env)
+    env.update(overrides)
+    return _run(REPO / "scripts" / "backup-preflight.sh", env=env, cwd=workspace.tmp)
+
+
+def _create_refused_by_preflight(workspace):
+    env = dict(workspace.env)
+    env["BACKUP_MIN_FREE_BYTES"] = "1000000000000"  # 1 TB reserve: cannot fit
+    return env, _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+
+
+def test_preflight_passes_with_sufficient_space(workspace) -> None:
+    result = _preflight(workspace)
+    assert result.returncode == 0, result.stderr
+    assert "preflight: OK" in result.stdout
+    for label in ("available", "estimated", "reserve", "safe"):
+        assert f"preflight: {label}" in result.stdout
+
+
+def test_preflight_refuses_before_any_docker_when_space_is_insufficient(workspace) -> None:
+    env, result = _create_refused_by_preflight(workspace)
+    assert result.returncode != 0
+    assert "insufficient free space" in result.stderr
+    assert not Path(env["STUB_LOG"]).exists()  # no docker/database call at all
+
+
+def test_preflight_refuses_unusable_destination(workspace) -> None:
+    blocker = workspace.tmp / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    result = _preflight(workspace, BACKUP_ROOT=str(blocker / "backups"))
+    assert result.returncode != 0
+    assert "cannot create backup destination" in result.stderr
+
+
+def test_preflight_fails_closed_when_capacity_is_unknown(workspace) -> None:
+    _stub(workspace.tmp / "bin" / "df", "#!/usr/bin/env bash\necho 'df: cannot read' >&2\nexit 1\n")
+    result = _preflight(workspace)
+    assert result.returncode != 0
+    assert "cannot determine free space" in result.stderr
+
+
+def test_preflight_fails_closed_when_database_size_is_unknown(workspace) -> None:
+    result = _preflight(workspace, STUB_DB_SIZE_EXIT="1")
+    assert result.returncode != 0
+    assert "cannot determine database size" in result.stderr
+
+
+def test_preflight_refuses_staging_on_a_different_filesystem(workspace) -> None:
+    staging = workspace.tmp / "staging"
+    staging.mkdir()
+    _stub(
+        workspace.tmp / "bin" / "stat",
+        "#!/usr/bin/env bash\ncase \"$*\" in\n  */staging*) echo 2 ;;\n  *) echo 1 ;;\nesac\n",
+    )
+    result = _preflight(workspace, BACKUP_STAGING_DIR=str(staging))
+    assert result.returncode != 0
+    assert "different filesystems" in result.stderr
+
+
+def test_preflight_ignores_unverified_leftovers_and_keeps_them(workspace) -> None:
+    """A failed older run's leftovers must not block backups and must not vanish."""
+    daily = workspace.root / "daily"
+    seeded = _write_complete_set(daily, "pos-backup-testhost-20240101T000000Z")
+    leftover = daily / "pos-backup-testhost-20240199T000000Z.tar.enc"
+    leftover.write_bytes(b"no checksum")
+    result = _preflight(workspace)
+    assert result.returncode == 0, result.stderr
+    assert seeded.exists() and leftover.exists()
+
+
+def test_failed_preflight_leaves_no_lock_and_publishes_nothing(workspace) -> None:
+    _, result = _create_refused_by_preflight(workspace)
+    assert result.returncode != 0
+    assert not (workspace.root / ".lock").exists()
+    assert _archives(workspace.root) == []
+    assert not list(workspace.root.glob(".staging-*"))
+    assert not list(workspace.root.rglob(".preflight-probe*"))
+
+
+def test_failed_preflight_keeps_the_existing_verified_set_byte_for_byte(workspace) -> None:
+    daily = workspace.root / "daily"
+    _write_complete_set(daily, "pos-backup-testhost-20240101T000000Z")
+    before = {path.name: path.read_bytes() for path in daily.iterdir()}
+    _, result = _create_refused_by_preflight(workspace)
+    assert result.returncode != 0
+    assert {path.name: path.read_bytes() for path in daily.iterdir()} == before
+
+
+def test_successful_preflight_keeps_the_five_artifact_flow(workspace) -> None:
+    result = _create(workspace)
+    assert result.returncode == 0, result.stderr
+    assert "preflight: OK" in result.stdout
+    archives = _archives(workspace.root)
+    assert len(archives) == 1
+    check = _verify(workspace, str(archives[0]))
+    assert check.returncode == 0, check.stdout + check.stderr
+    naming = [path.name for path in archives[0].parent.iterdir()]
+    assert len(naming) == 5
+    assert sum(name.endswith(".manifest.json") for name in naming) == 1
+def test_backup_create_runs_preflight_before_the_lock() -> None:
+    """The canonical path (deploy/update/scheduled all end here) cannot skip it."""
+    body = (REPO / "scripts" / "backup-create.sh").read_text(encoding="utf-8")
+    preflight = body.index('"$PREFLIGHT"')
+    lock = body.index('mkdir "$LOCK_DIR"')
+    dump = body.index("pg_dump -U")
+    assert preflight < lock < dump
+
+
+def test_update_and_deploy_paths_reach_the_preflight() -> None:
+    deploy = (REPO / "scripts" / "deploy-backup.sh").read_text(encoding="utf-8")
+    update = (REPO / "scripts" / "update-backup.sh").read_text(encoding="utf-8")
+    assert '"$CREATE"' in deploy
+    assert '"$DEPLOY_BACKUP"' in update
