@@ -318,14 +318,16 @@ sequences, closed-day financial match, uploads over HTTP, reconciled timings).
 Still open: scheduled backups and weekly/monthly promotion (M10.2b/c — unit
 templates exist but nothing is enabled; promotion is designed only), offsite
 queue (M10.3), and the clean-host drill (M10.4b). **M10.2a (2026-12-14), corrected
-in M10.2a.1 and M10.2a.2:** a disk-space preflight
+in M10.2a.1, M10.2a.2 and M10.2a.3:** a disk-space preflight
 (`scripts/backup-preflight.sh`) runs in the canonical create path before the lock,
 dump and staging and fails closed on unknown capacity, permissions, filesystem or
 inodes. It measures the uploads archive with a real `tar` stream, because `du -sb`
 misses per-entry headers and padding, and reserves
 `3 × (pg_database_size + 25%) + 2 × uploads archive + uploads on disk + 2 MiB`
 for the coexisting staged payload, plaintext tar and ciphertext. A post-capture
-`--stage-check` re-measures the real payload, so uploads growing during the run
+`--stage-check` measures the staged payload's actual tar stream with the same tar
+options/member list as `backup-create.sh` and re-checks free inodes for the
+archive/config files still to be created, so uploads growing during the run
 cannot silently invalidate the estimate. Peak was measured with the real `age`
 at 3.0 × (D + U) and a real disk-full run was contained (no lock, no staging,
 nothing published) — see `M10_2A_COMPLETION_REPORT.md`.

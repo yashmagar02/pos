@@ -154,10 +154,11 @@ not the restaurant server), clean-host restore (M10.4b), CI.
 * Any automated CI run for any M10 commit.
 * `age` on a real Linux host / the production target (container evidence only).
 
-### 4.7 Peak-storage measurement, uploads archive and disk-full injection (M10.2a.2)
+### 4.7 Peak-storage measurement, uploads archive and disk-full injection (M10.2a.3)
 
 The capacity model is `3 × dump estimate + 2 × measured uploads archive + uploads
-on disk + 2 MiB`. It is not accepted on arithmetic alone:
+on disk + 2 MiB`; the post-capture check measures the actual staged payload tar
+stream and re-checks free inodes. It is not accepted on arithmetic alone:
 
 | Evidence | Result |
 |----------|--------|
@@ -167,13 +168,16 @@ on disk + 2 MiB`. It is not accepted on arithmetic alone:
 | Real create run on 3,000 one-byte files + 2 MiB dump, real `age` | staged payload 14,524,416 B, peak **24,907,776 B** ≤ estimate 28,499,968 B; a.1 allowance was 9,970,472 B; five-artifact set published and verified |
 | Real ENOSPC: 24 MiB tmpfs, database reports 1 MiB but `pg_dump` writes 30 MiB | preflight `safe yes`, then `cat: write error: No space left on device`, exit 1, **no lock, no staging, nothing published** |
 | Disk shrinks after the preflight (stub `df`), seeded verified set present | `--stage-check` refuses before the tar; no lock, no staging, seeded set byte-for-byte unchanged |
+| Real block-aligned fixture: 3,000 × 4,096 B files, GNU tar 1.35 on tmpfs | `du -s --block-size=1` 12,296,192 B vs tar **13,834,240 B**; corrected post-capture need **29,765,632 B** vs old du formula 26,689,536 B; real stage-check `inodes 994212 free, 16 needed`, `safe yes` |
+| Real uploads growth through Docker/tar fixture (3,000 × 4,096 B files added before copy, 27 MiB staging boundary) | old du formula fits, corrected tar formula refuses; no lock, no staging, seeded verified set byte-for-byte unchanged |
+| Post-capture inodes after a passing preflight (15 free; `-` unknown) | both refuse (`insufficient free inodes after capture` / `cannot determine free inodes after capture`); no lock, no staging, seeded set unchanged |
 | Impossible reserve through the full create path | refused before any Docker call: no lock, no staging, no artifact, `docker` never invoked |
 | Inode check on a Windows/CIFS mount (`df -Pi` = `-`) | refused `cannot determine free inodes` (fail closed); Linux containers report real numbers |
 
 Scripts: `tmp/peak-evidence.sh`, `tmp/peak-tiny-evidence.sh`,
 `tmp/tiny-evidence.sh`, `tmp/disk-full-evidence.sh`, `tmp/refusal-evidence.sh`,
-`tmp/dump-size-evidence.sh` (all git-ignored). Details in
-`M10_2A_COMPLETION_REPORT.md` § 6.
+`tmp/dump-size-evidence.sh`, `tmp/m102a3-evidence.sh` (all git-ignored). Details
+in `M10_2A_COMPLETION_REPORT.md` § 6.
 
 ---
 
@@ -202,7 +206,7 @@ permission, branch protection requiring `India POS CI`).
 
 | Item | State | Why it matters |
 |------|-------|----------------|
-| M10.2a disk preflight | **Implemented, locally tested** (2026-12-14; corrected in M10.2a.1 and M10.2a.2, `M10_2A_COMPLETION_REPORT.md`) | A run that cannot fit now fails before the lock and the dump; see § 6.1 |
+| M10.2a disk preflight | **Implemented, locally tested** (2026-12-14; corrected in M10.2a.1, M10.2a.2 and M10.2a.3, `M10_2A_COMPLETION_REPORT.md`) | A run that cannot fit now fails before the lock and the dump; see § 6.1 |
 | M10.2b systemd schedule | **Assets prepared, not enabled, not tested** | Backups are still manual/deploy-triggered; activation waits for M10-01 |
 | M10.2c weekly/monthly promotion | **Designed, not implemented** | No month-scale history until M10-04 approves retention and disk budget |
 | M10.3 offsite copy / WAN-return | **Not implemented** | A single disk still holds both the data and its backups |
@@ -215,23 +219,33 @@ budget.
 
 ### 6.1 M10.2 status and remaining dependencies
 
-1. **M10.2a — done, locally tested; capacity model corrected in M10.2a.1 and
-   M10.2a.2.** `scripts/backup-preflight.sh` is called by `scripts/backup-create.sh`
-   before the lock, the dump, staging and any Docker call other than a read-only
-   `pg_database_size()`, and again as `--stage-check` before the payload tar.
-   Fail-closed on unknown capacity, permissions, filesystem or inodes. The peak is
+1. **M10.2a — done, locally tested; capacity model corrected in M10.2a.1,
+   M10.2a.2 and M10.2a.3.** `scripts/backup-preflight.sh` is called by
+   `scripts/backup-create.sh` before the lock, the dump, staging and any Docker
+   call other than a read-only `pg_database_size()`, and again as `--stage-check`
+   before the payload tar. Fail-closed on unknown capacity, permissions,
+   filesystem or inodes. The initial peak is
    `3 × (pg_database_size + 25%) + 2 × measured uploads archive + uploads on disk
    + 2 MiB` because the staged payload, the plaintext tar and the age ciphertext
    coexist; the dump margin is deliberate, not a proven bound. The uploads archive
    is measured with a real `tar` stream, not inferred from `du -sb`, which misses
    per-entry headers and padding. An uploads-only floor (a strict subset of the
    full estimate) refuses before the database is queried, and the staging
-   filesystem must have `uploads entries + 16` free inodes. The newest verified set
-   is reported, never used as a capacity bound. Reserve from
+   filesystem must have `uploads entries + 16` free inodes. After capture,
+   `--stage-check` measures the actually staged payload's tar stream with the
+   same tar binary, options and member list as `backup-create.sh`
+   (`pg_dump.custom uploads MANIFEST.json`), requires `2 × staged tar + 2 MiB`
+   for the plaintext tar and ciphertext, and re-checks free inodes against `16`
+   for the archive/checksum/config/sidecar files still to be created; unknown
+   tar or inode data refuses. Uploads are not claimed to be an immutable
+   snapshot: the stage check validates the captured payload. The newest verified
+   set is reported, never used as a capacity bound. Reserve from
    `BACKUP_MIN_FREE_BYTES` (env → `config.env` → 512 MiB). Report is `staging fs
    dev`/`available`/`database`/`uploads`/`inodes`/`estimated`/`reserve`/`newest
-   verified`/`safe`. Full contract and failure evidence: `M10_BACKUP_DR.md` § 6.1
-   and `M10_2A_COMPLETION_REPORT.md`.
+   verified`/`safe`; the stage check reports `staged payload`/`staged
+   archive`/`remaining need`/`available`/`inodes`/`reserve`/`safe`. Full contract
+   and failure evidence: `M10_BACKUP_DR.md` § 6.1 and
+   `M10_2A_COMPLETION_REPORT.md`.
 2. **M10.2b — assets only.** `scripts/systemd/pos-backup.service` and
    `scripts/systemd/pos-backup.timer` exist as templates; **no script installs or
    enables them** and the service has no `[Install]` section, so it can never be

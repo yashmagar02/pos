@@ -1,18 +1,19 @@
 # M10.2a Completion Report — Disk-space preflight
 
-**Date:** 2026-12-14 (IST)
+**Date:** 2026-12-14 (IST); M10.2a.3 update 2026-12-15 (IST)
 **Branch:** `india-pos-development`
 **Implementation commits:** `12ce949df` (M10.2a), `3964c29c7` + `a181e818f`
-(M10.2a.1), `3c6dd325f` (M10.2a.2)
+(M10.2a.1), `3c6dd325f` (M10.2a.2), `069fc6df9` (M10.2a.3)
 **Status:** **Implemented, locally tested** (pytest inside Docker Desktop Linux
 containers, plus live runs against the running stack, one real-`age` run on a
-tmpfs that was allowed to fill, and a real tar measurement of a 5,000-file
-fixture). **Not Linux-runtime tested** on a systemd host, **not CI validated**,
-**not a production sign-off**.
+tmpfs that was allowed to fill, a real tar measurement of a 5,000-file fixture,
+and a real tar-vs-du measurement of 3,000 block-aligned files on tmpfs).
+**Not Linux-runtime tested** on a systemd host, **not CI validated**, **not a
+production sign-off**.
 
 ---
 
-## 0. Correction history (M10.2a → M10.2a.1 → M10.2a.2)
+## 0. Correction history (M10.2a → M10.2a.1 → M10.2a.2 → M10.2a.3)
 
 M10.2a shipped this estimate:
 
@@ -41,6 +42,16 @@ extraction recreates every uploads entry in staging. M10.2a.2 closes both, and
 adds a post-capture re-check so uploads that grow after the preflight cannot
 silently invalidate the estimate.
 
+A third review of M10.2a.2 found that its post-capture `--stage-check` still used
+`du -s --block-size=1` on the staged payload and assumed two copies of that
+measurement covered the plaintext tar and ciphertext. That repeats the same
+mistake at the second stage: tar headers and per-file padding make the archive
+larger than the extracted directory on disk (on a 3,000 × 4,096-byte-file
+fixture, 13,834,240 B tar vs 12,296,192 B on disk). The post-capture check also
+did not re-check free inodes for the archive, checksum and configuration files
+still to be created. M10.2a.3 corrects both; the initial preflight formula is
+unchanged.
+
 | Issue found in review | Correction |
 |-----------------------|------------|
 | Peak is three copies, not two (a.1) | `3 × dump + 2 × uploads archive + uploads on disk + 2 MiB`, with a measured peak assertion (§ 6.2) |
@@ -53,6 +64,8 @@ silently invalidate the estimate.
 | Extraction needs inodes, not only bytes (a.2) | `df -Pi` free inodes must cover `uploads entries + 16`; unknown inode data refuses |
 | Uploads can grow between preflight and capture (a.2) | Second mode `--stage-check <payload>` re-checks the real staged payload before the tar; failure publishes nothing |
 | Old `du -sb` uploads floor (a.2) | Floor is `2 × uploads archive + uploads on disk + 2 MiB`, still before the DB query |
+| Post-capture `--stage-check` used `du` of the staged payload, not the tar stream (a.3) | Measure the actual staged payload with the same tar binary, options and member list as `backup-create.sh` (`pg_dump.custom uploads MANIFEST.json`): `2 × staged tar + 2 MiB`; fail closed on tar failure or invalid output |
+| Post-capture inodes were not re-checked (a.3) | Re-check `df -Pi` after capture: free inodes must cover the `16` archive/checksum/config/sidecar entries still to be created; unknown inode data refuses |
 
 ## 1. Scope
 
@@ -77,7 +90,8 @@ inherit it (§ 3).
 | 5 | Staging and destination on one filesystem | `stat -c %d` equality | refuse `different filesystems` |
 | 6 | Uploads size, archive representation and entry count known | `du -sb` (apparent, reported), `du -s --block-size=1` (extracted cost), `tar -cf - \| wc -c` (archive cost), `find \| wc -l` (entries); a missing dir is unknown, never zero | refuse `uploads directory is missing` / `cannot determine uploads size` / `cannot determine uploads disk usage` / `cannot measure the uploads archive` |
 | 6b | Staging filesystem has enough free inodes | `df -Pi` on `BACKUP_STAGING_DIR` ≥ `uploads entries + 16` | refuse `insufficient free inodes` / `cannot determine free inodes (filesystem does not report them)` |
-| 6c | Uploads did not outgrow the estimate during capture | `backup-preflight.sh --stage-check <payload>` measures the real staged payload and requires room for two more copies | refuse `staged payload no longer fits` (nothing published) |
+| 6c | Staged payload still fits the remaining post-capture writes | `backup-preflight.sh --stage-check <payload>` measures `tar -C <payload> -cf - pg_dump.custom uploads MANIFEST.json \| wc -c` and requires `free − reserve ≥ 2 × staged tar + 2 MiB` | refuse `staged payload no longer fits` / `cannot measure the staged payload archive` (nothing published) |
+| 6d | Post-capture free inodes known and sufficient | `df -Pi` on the staging directory ≥ `16` for the payload tar, ciphertext, both checksums, config dir/env/plain tar/ciphertext/checksum and sidecar still to be created | refuse `insufficient free inodes after capture` / `cannot determine free inodes after capture (filesystem does not report them)` |
 | 7 | Existing verified backups listable | `find` newest-first, verified with `backup-set.py verify`; reported only, never used for capacity | refuse `cannot list existing backups` / `cannot stat existing archive` |
 | 8 | Database size known | `pg_database_size(current_database())` via `docker exec` (read-only) | refuse `cannot determine database size` |
 | 9 | Reserve known | `BACKUP_MIN_FREE_BYTES`: env → `config.env` (read with `sed`, never sourced) → 512 MiB | refuse `malformed …` |
@@ -121,11 +135,17 @@ The check refuses in two stages:
    the uploads alone cannot fit.
 2. **Full estimate** with the live database size.
 
-A third check runs *after* capture: `--stage-check` measures the payload that
-really exists (dump + extracted uploads + manifest) and requires
-`free − reserve ≥ 2 × payload + 2 MiB` before the tar starts. Uploads are not an
-immutable snapshot — the app keeps writing while the backup runs — so growth is
-detected instead of assumed away. If it fails, nothing is published and the staged
+A third check runs *after* capture: `--stage-check` measures the staged
+payload's actual tar stream with the same tar binary, options and member list as
+`backup-create.sh` step 4
+(`tar -C "$PAYLOAD_DIR" -cf - pg_dump.custom uploads MANIFEST.json | wc -c`),
+requires `free − reserve ≥ 2 × staged tar + 2 MiB`, and re-checks free inodes
+for the archive, checksum, configuration and sidecar entries still to be created
+(`STAGE_INODE_ALLOWANCE = 16`). Unknown capacity, unknown inodes, tar failure or
+an empty/non-numeric tar measurement all refuse. Uploads are not an immutable
+snapshot — the app keeps writing while the backup runs — so the post-capture
+check validates the actually captured staged payload instead of assuming the
+source tree remained unchanged. If it fails, nothing is published and the staged
 files are removed.
 
 ### 2.1 Is `pg_database_size()` a defensible stand-in for the dump?
@@ -163,8 +183,9 @@ preflight: OK
 ```
 
 The floor path prints `estimated        at least <bytes> B (uploads only,
-database size not queried)`. The stage check prints `staged payload`,
-`remaining need`, `available`, `reserve`, `safe`. On refusal:
+database size not queried)`. The stage check prints `staged payload` (`B on
+disk`), `staged archive` (`B`), `remaining need`, `available`, `inodes`
+(`<free> free, 16 needed`), `reserve`, `safe`. On refusal:
 `PREFLIGHT REFUSED: <reason>` on stderr plus "No dump was started, no lock taken,
 no backup published, no pruning done." (or, after capture, "No archive was
 published and no pruning was done; the staged files are removed."), exit 1.
@@ -201,6 +222,14 @@ the real work use one location. Static tests assert the ordering and both caller
   check before the payload tar, header docs),
   `back/tests/test_backup_scripts.py` (disk-usage peak sampling, 10 new tests),
   and the M10 docs listed above.
+* Modified (M10.2a.3): `scripts/backup-preflight.sh` (post-capture
+  `--stage-check` now measures the actual staged payload tar stream with the same
+  tar options/member list as `backup-create.sh`, computes `2 × staged tar + 2
+  MiB`, re-checks free inodes with `STAGE_INODE_ALLOWANCE = 16`, fails closed on
+  tar/inode unknown and prints the new stage/inode lines),
+  `back/tests/test_backup_scripts.py` (11 new tests; Docker stub gained an
+  optional uploads-mutation hook for the real tree-growth regression), and the
+  M10 docs listed above. `scripts/backup-create.sh` is unchanged.
 
 ## 5. Tests
 
@@ -211,9 +240,25 @@ docker run --rm -e POS_REPO_ROOT=/repo -v "$PWD:/repo:ro" -w /repo/back \
   pos-back:latest python -m pytest tests/test_backup_status.py tests/test_backup_scripts.py -q
 ```
 
-**104 passed, 3 skipped** (73.21 s in the final M10.2a.2 run). M10.2a.1 was
-94 passed / 3 skipped, M10.2a 84 / 3. The 3 skips are the git-worktree tests (no
-`git` in the container) and were already skipped. No existing test was weakened.
+**115 passed, 3 skipped** (197.89 s in the final M10.2a.3 run). M10.2a.2 was
+104 passed / 3 skipped, M10.2a.1 94 / 3, M10.2a 84 / 3. The 3 skips are the
+git-worktree tests (no `git` in the container) and were already skipped. No
+existing test was weakened.
+
+New tests (11) for M10.2a.3:
+
+| Test | What it proves |
+|------|----------------|
+| `test_stage_check_measures_tar_stream_not_du_for_block_aligned_files` | 2,000 staged payload files of 4,096 B where tar > `du -sB1`; stage check prints the measured tar size and `2 × tar + 2 MiB` need |
+| `test_stage_check_refuses_boundary_where_old_du_formula_would_pass` | Disk byte boundary where `2 × staged du + 2 MiB` fits but `2 × staged tar + 2 MiB` does not: refuses; old formula would have passed |
+| `test_stage_check_fails_closed_when_staged_tar_measurement_fails` | Failing staged-payload tar: refusal `cannot measure the staged payload archive` |
+| `test_stage_check_fails_closed_when_staged_tar_measurement_is_empty` | tar exit 0 with no stream (0 bytes): same refusal |
+| `test_stage_check_fails_closed_when_staged_tar_size_is_not_numeric` | Non-numeric measurement result: same refusal |
+| `test_stage_check_succeeds_with_sufficient_bytes_and_inodes` | Sufficient byte and inode capacity (16 free, 16 needed): exit 0, exact model lines, payload intact |
+| `test_create_stage_check_detects_real_uploads_growth_from_docker_capture` | Docker/tar fixture mutates the real uploads tree during copy (3,000 × 4,096 B); old du formula fits 27 MiB, corrected stage check refuses; no lock, no staging, seeded verified set byte-for-byte unchanged |
+| `test_create_refuses_when_staged_payload_tar_measurement_fails` | Staged-payload tar failure through `backup-create.sh`: refusal after capture; no lock, no staging, seeded set byte-for-byte unchanged |
+| `test_create_refuses_after_capture_when_inodes_are_low_or_unknown` (2 cases: `15` and `-`) | Initial inode preflight passes, post-capture inode check refuses at 15 free (< 16) and on unknown `-`; no lock, no staging, seeded set byte-for-byte unchanged |
+| `test_successful_backup_publishes_and_verifies_all_five_artifacts` | Successful stage check through create: all five artifacts produced and normal + full verification pass |
 
 New tests (10) for M10.2a.2:
 
@@ -363,7 +408,7 @@ measured (block usage) after each encryption:
 ```
 uploads apparent            : 3000 B
 uploads archive             : 3082240 B
-staged payload              : 14524416 B          (stage-check output)
+staged payload              : 14524416 B          (M10.2a.2 stage-check output)
 observed staging peak       : 24907776 B
 preflight estimate (a.2)    : 28499968 B
 M10.2a.1 formula would allow:  9970472 B
@@ -383,11 +428,49 @@ the preflight → refusal, no lock, no staging, seeded set unchanged).
 ### 6.7 Inodes on this workstation
 
 Git Bash on Windows reports `df -Pi` inode columns as `-` (`C: - - - - /c`), so the
-new inode check **refuses** a preflight run from the Windows checkout:
+initial inode check **refuses** a preflight run from the Windows checkout:
 `cannot determine free inodes (filesystem does not report them)`. That is the
 intended fail-closed behaviour — the backup host is Linux, where `df -Pi` reports
 real numbers (the container runs in § 6.5/6.6 printed e.g. `66379916 free, 3020
-needed`). It is recorded here so nobody reads the Windows refusal as a regression.
+needed`). The post-capture inode check has the same fail-closed behaviour for
+unknown data and refuses when fewer than 16 free inodes remain; tested via
+`test_create_refuses_after_capture_when_inodes_are_low_or_unknown` (15 free and
+`-`). It is recorded here so nobody reads the Windows refusal as a regression.
+
+### 6.8 Real tar-vs-du measurement on block-aligned files (M10.2a.3)
+
+`tmp/m102a3-evidence.sh` / `.log` (not committed) ran inside `pos-back:latest`
+with `/work` mounted as a 256 MiB **tmpfs**. Environment and fixture:
+
+```
+kernel: Linux 6.18.58.1-microsoft-standard-WSL2 x86_64
+tar: tar (GNU tar) 1.35
+filesystem: tmpfs (statfs type: tmpfs) on /work, 262144 1K-blocks
+files: 3000 × 4096-byte files under uploads/blocks + pg_dump.custom + MANIFEST.json
+```
+
+| Measure | Result |
+|---------|--------|
+| `du -sb payload` (apparent) | 12,288,539 B |
+| `du -s --block-size=1 payload` (on disk) | 12,296,192 B |
+| `tar -C payload -cf - pg_dump.custom uploads MANIFEST.json \| wc -c` | **13,834,240 B** |
+| Old (`du`-based) remaining need `2 × du + 2 MiB` | 26,689,536 B |
+| Corrected remaining need `2 × tar + 2 MiB` | **29,765,632 B** |
+| Understated by the old post-capture formula | 3,076,096 B |
+| Real stage-check on that payload | `staged payload 12296192 B on disk`, `staged archive 13834240 B`, `remaining need 29765632 B`, `available 256139264 B`, `inodes 994212 free, 16 needed`, `reserve 0 B`, `safe yes`, exit 0 |
+
+The post-capture inode check in that real run saw 994,212 free inodes against
+16 needed. Before capture, the preflight checks `df -Pi` free inodes against
+`uploads entries + 16` (`uploads entries` + staging dir, lock dir, five published
+files and config staging); after capture it checks `df -Pi` free inodes against
+16 for the archive, ciphertext, checksums, config files and sidecar still to be
+created. Both refuse on unknown (`-`) or insufficient inode counts.
+
+Block-aligned files cannot hide behind per-file padding: the gap comes from the
+512-byte header per file (3,000 × 512 = 1,536,000 B) plus directory/file entries
+and end blocks. Regression tests use the same 4,096-byte many-file shape, the
+old-pass/new-refuse df boundary, and real uploads tree growth through the
+Docker/tar fixture.
 
 ## 7. Not done (by scope and by blocker)
 
@@ -424,17 +507,21 @@ needed`). It is recorded here so nobody reads the Windows refusal as a regressio
    lifecycle; the 25% dump margin is deliberate and measured on one small data set
    (see § 2.1). A larger, less compressible database could still fill the disk
    mid-run — § 6.3 shows that failure is contained, not prevented.
-6. **Uploads are not an immutable snapshot.** The four uploads measurements
-   (`du -sb`, `du -sB1`, `find`, `tar`) are separate passes over a directory the
-   running app still writes to, so they agree only approximately and can each see
-   a different tree. The post-capture `--stage-check` catches **net growth** that
-   no longer fits; it does not freeze the tree. A file added after the stage check
-   but before/during the tar is captured by the tar and counted by the ciphertext,
-   and the 2 MiB allowance plus the measured archive size absorb the small drift —
-   but this is a guard, not a snapshot guarantee.
-7. **Inode check is Linux-only in practice.** `df -Pi` on a Windows/CIFS mount
-   reports `-`, so the preflight refuses there (§ 6.7). The needed count is
-   `uploads entries + 16`, i.e. it covers extraction and the backup working files,
-   not other processes' inode use on the same filesystem during the run.
+6. **Uploads are not an immutable snapshot.** The initial preflight's uploads
+   measurements (`du -sb`, `du -sB1`, `find`, `tar`) are separate passes over a
+   directory the running app still writes to, so they agree only approximately
+   and can each see a different tree. The post-capture `--stage-check` no longer
+   assumes the source tree stayed unchanged: it measures the tar stream of the
+   actually captured staged payload with the same tar options/member list that
+   `backup-create.sh` uses for the archive. That validates the captured payload,
+   not an immutable snapshot of the source uploads; files written by the app
+   after extraction are not in this run's payload. The 2 MiB allowance and the
+   measured archive size remain a guard, not a snapshot guarantee.
+7. **Inode checks are Linux-only in practice.** `df -Pi` on a Windows/CIFS mount
+   reports `-`, so both the preflight and the post-capture stage check refuse
+   there (§ 6.7). The initial needed count is `uploads entries + 16` (extraction
+   plus backup working files); the post-capture needed count is `16` (archive,
+   ciphertext, checksums, config files and sidecar still to be created). Neither
+   covers other processes' inode use on the same filesystem during the run.
 
 **Production verdict: unchanged — NO-GO.**
