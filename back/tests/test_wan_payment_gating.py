@@ -165,6 +165,22 @@ class TestWanPaymentGating(PgClientTestCase):
         self.assertEqual(r.status_code, 503, r.text)
         create.assert_not_called()
 
+    @patch("app.main.settings.product_edition", "india")
+    def test_revolut_order_uses_inr_in_india_edition(self) -> None:
+        order_id = self._order_id()
+        with patch(
+            "app.main._revolut_create_order",
+            return_value={"id": "rev-inr", "checkout_url": "https://checkout.test"},
+        ) as create, patch("app.wan_probe.wan_reachable", new=lambda: True):
+            response = self.client.post(
+                f"/orders/{order_id}/create-revolut-order",
+                params={"table_token": self.table.token},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(create.call_args.kwargs["currency"], "INR")
+        self.assertEqual(create.call_args.kwargs["amount_cents"], 15000)
+
     def test_card_intent_created_when_wan_up(self) -> None:
         order_id = self._order_id()
         intent = MagicMock()

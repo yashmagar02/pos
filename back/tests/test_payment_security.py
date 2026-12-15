@@ -208,6 +208,32 @@ class TestPaymentSecurity(PgClientTestCase):
         self.assertEqual(body["amount"], 10000)
         self.assertEqual(body["method"], "card")
 
+    @patch("app.main.settings.product_edition", "india")
+    @patch("app.wan_probe.wan_reachable", new=lambda: True)
+    @patch("stripe.PaymentIntent.create")
+    def test_india_payment_intent_uses_inr_and_server_order_total(self, mock_create):
+        response = self.client.post(
+            f"/menu/{self.table.token}/order",
+            json={"items": [{"product_id": self.product.id, "quantity": 1}]},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        order_id = response.json()["order_id"]
+
+        mock_intent = MagicMock()
+        mock_intent.client_secret = "cs_test_inr"
+        mock_intent.id = "pi_inr"
+        mock_create.return_value = mock_intent
+
+        response = self.client.post(
+            f"/orders/{order_id}/create-payment-intent",
+            params={"table_token": self.table.token},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        kwargs = mock_create.call_args.kwargs
+        self.assertEqual(kwargs["currency"], "inr")
+        self.assertEqual(kwargs["amount"], 10000)
+        self.assertEqual(response.json()["amount"], 10000)
+
     def test_create_crypto_payment_intent_requires_toggle(self):
         """method=crypto without stripe_crypto_enabled → 400 (#439)."""
         response = self.client.post(

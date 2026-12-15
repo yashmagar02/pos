@@ -3,6 +3,7 @@ import os
 import sys
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 # Container cwd=/app → "app.*"; repo checkout with "back" on path → "back.app.*"
 _back_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -131,9 +132,10 @@ class TestReservationEmailTemplate(unittest.TestCase):
             reservation_prepayment_text="Pague al llegar.",
             reservation_arrival_tolerance_minutes=10,
         )
-        _sub, text, inner = render_confirmation_email(
-            tenant, "Ana", "2026-03-22", "19:00", 2, None, lang="es"
-        )
+        with patch("app.reservation_email_template.settings.product_edition", "satisfecho"):
+            _sub, text, inner = render_confirmation_email(
+                tenant, "Ana", "2026-03-22", "19:00", 2, None, lang="es"
+            )
         self.assertIn("Importe del prepago:", text)
         self.assertIn("5.00 EUR", text)
         self.assertIn("Pague al llegar.", text)
@@ -141,6 +143,15 @@ class TestReservationEmailTemplate(unittest.TestCase):
         self.assertIn("minutos", text.lower())
         self.assertIn("Importe del prepago", inner)
         self.assertIn("Pague al llegar.", inner)
+
+    def test_india_reservation_prepayment_uses_inr_even_for_legacy_code(self):
+        tenant = _tenant(reservation_prepayment_cents=500, currency_code="EUR")
+        with patch("app.reservation_email_template.settings.product_edition", "india"):
+            _sub, text, _inner = render_confirmation_email(
+                tenant, "Ana", "2026-03-22", "19:00", 2, None, lang="en"
+            )
+        self.assertIn("5.00 INR", text)
+        self.assertNotIn("5.00 EUR", text)
 
     def test_confirmation_german_default_body_and_labels(self):
         tenant = _tenant(

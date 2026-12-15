@@ -12,8 +12,9 @@ from sqlmodel import Session, select
 from . import models
 from . import promo_service as promo_svc
 from .category_codes import get_public_category_display_label
-from .tenant_currency import normalize_tenant_currency_fields
+from .tenant_currency import is_india_edition, normalize_tenant_currency_fields
 from .translation_service import TranslationService
+from .settings import settings
 
 _UPLOADS_DIR = Path(__file__).resolve().parent.parent / "uploads"
 
@@ -417,8 +418,11 @@ def build_public_tenant_menu(
         return None  # type: ignore[return-value]
 
     currency_code, _currency_symbol = normalize_tenant_currency_fields(
-        tenant.currency_code,
+        "INR" if is_india_edition(settings.product_edition) else tenant.currency_code,
         tenant.currency,
+        default_currency_code=(
+            "INR" if (settings.product_edition or "").strip().lower() == "india" else "EUR"
+        ),
     )
     tenant_name = tenant.name or ""
     if lang != "en":

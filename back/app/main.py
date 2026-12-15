@@ -150,8 +150,12 @@ from .phone_utils import normalize_phone_to_e164
 from .contact_validation import normalize_email_address, normalize_phone_e164
 from .tenant_currency import (
     apply_tenant_currency_api_dict,
+    effective_tenant_currency_code,
+    is_india_edition,
+    new_tenant_currency_fields,
     normalize_tenant_currency_fields,
     sync_tenant_currency_symbol_from_code,
+    validate_tenant_currency_code,
 )
 from . import restaurant_groups as rg
 from . import branch_fulfillment as hub_ff
@@ -1869,8 +1873,10 @@ def get_public_satisfecho_delivery_config(
         "postal_codes": postal if postal else [],
         "restaurant_latitude": float(tenant.latitude) if radius_active else None,
         "restaurant_longitude": float(tenant.longitude) if radius_active else None,
-        "currency_code": tenant.currency_code,
-        "currency": tenant.currency,
+        "currency_code": effective_tenant_currency_code(
+            tenant.currency_code, settings.product_edition
+        ),
+        "currency": "₹" if is_india_edition(settings.product_edition) else tenant.currency,
         "price_display_mode": tenant_price_display_mode(tenant),
     }
 
@@ -3435,6 +3441,7 @@ async def register(
             name=tenant_name,
             ui_modules=new_tenant_ui_modules_stored(),
             saas_subscription_status=initial_status_for_new_tenant(),
+            **new_tenant_currency_fields(settings.product_edition),
         )
         session.add(tenant)
         session.commit()
@@ -5324,7 +5331,11 @@ def get_tenant_settings(
 
     _mask_tenant_secrets(tenant, tenant_dict)
 
-    apply_tenant_currency_api_dict(tenant_dict)
+    apply_tenant_currency_api_dict(
+        tenant_dict,
+        default_currency_code="INR" if is_india_edition(settings.product_edition) else "EUR",
+        force_currency_code="INR" if is_india_edition(settings.product_edition) else None,
+    )
     tenant_dict["ui_modules"] = resolve_tenant_ui_modules(tenant.ui_modules)
     from .staff_home import tenant_staff_home_mode
     from .waiter_floor_settings import tenant_waiter_floor_recent_orders_limit
@@ -5494,21 +5505,26 @@ def update_tenant_settings(
                 raise HTTPException(status_code=400, detail="Invalid default tax")
         tenant.default_tax_id = tenant_update.default_tax_id or None
 
-    if tenant_update.currency_code is not None:
-        currency_code = (
-            tenant_update.currency_code.strip().upper()
-            if isinstance(tenant_update.currency_code, str)
-            else None
-        )
-        if currency_code:
-            if len(currency_code) != 3 or not currency_code.isalpha():
-                raise HTTPException(
-                    status_code=400,
-                    detail="currency_code must be a 3-letter ISO code (e.g. EUR)",
-                )
-            tenant.currency_code = currency_code
-        else:
-            tenant.currency_code = None
+    if is_india_edition(settings.product_edition):
+        try:
+            requested_code = (
+                tenant_update.currency_code
+                if "currency_code" in tenant_update.model_fields_set
+                else "INR"
+            )
+            tenant.currency_code = validate_tenant_currency_code(
+                requested_code, settings.product_edition
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        tenant.currency = "₹"
+    elif tenant_update.currency_code is not None:
+        try:
+            tenant.currency_code = validate_tenant_currency_code(
+                tenant_update.currency_code, settings.product_edition
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # Legacy currency symbol (still accepted; not used for Stripe anymore if currency_code is set)
     if tenant_update.currency is not None:
@@ -6147,7 +6163,11 @@ def update_tenant_settings(
 
     _mask_tenant_secrets(tenant, tenant_dict)
 
-    apply_tenant_currency_api_dict(tenant_dict)
+    apply_tenant_currency_api_dict(
+        tenant_dict,
+        default_currency_code="INR" if is_india_edition(settings.product_edition) else "EUR",
+        force_currency_code="INR" if is_india_edition(settings.product_edition) else None,
+    )
     tenant_dict["ui_modules"] = resolve_tenant_ui_modules(tenant.ui_modules)
     from .staff_home import tenant_staff_home_mode
     from .waiter_floor_settings import tenant_waiter_floor_recent_orders_limit
@@ -14876,8 +14896,15 @@ def get_menu(
         "tenant_website": tenant.website if tenant else None,
         "tenant_currency_code": (
             _menu_cc := normalize_tenant_currency_fields(
-                tenant.currency_code if tenant else None,
+                (
+                    "INR"
+                    if tenant and is_india_edition(settings.product_edition)
+                    else tenant.currency_code if tenant else None
+                ),
                 tenant.currency if tenant else None,
+                default_currency_code=(
+                    "INR" if is_india_edition(settings.product_edition) else "EUR"
+                ),
             )
         )[0],
         "tenant_currency": _menu_cc[1],
@@ -19736,14 +19763,19 @@ def create_payment_intent(
     # 1) tenant.currency_code (ISO 4217) if set
     # 2) legacy tenant.currency symbol mapping
     # 3) global default settings.stripe_currency
-    tenant_currency_code = tenant.currency_code
-    if tenant_currency_code and isinstance(tenant_currency_code, str):
-        stripe_currency = tenant_currency_code.strip().lower()
-    else:
-        currency_symbol = tenant.currency if tenant.currency else None
-        stripe_currency = (
-            _get_stripe_currency_code(currency_symbol) or settings.stripe_currency
+    if is_india_edition(settings.product_edition):
+        stripe_currency = effective_tenant_currency_code(
+            tenant.currency_code, settings.product_edition
         ).lower()
+    else:
+        tenant_currency_code = tenant.currency_code
+        if tenant_currency_code and isinstance(tenant_currency_code, str):
+            stripe_currency = tenant_currency_code.strip().lower()
+        else:
+            currency_symbol = tenant.currency if tenant.currency else None
+            stripe_currency = (
+                _get_stripe_currency_code(currency_symbol) or settings.stripe_currency
+            ).lower()
 
     # WAN gate: every server-side Stripe call needs the Internet. This covers both
     # card and crypto — Stripe.js only confirms client-side, the intent is created here.
@@ -20047,13 +20079,15 @@ def create_revolut_order(
             status_code=400, detail="Revolut is not configured for this tenant"
         )
 
-    currency = "EUR"
-    if tenant.currency_code and isinstance(tenant.currency_code, str):
+    if is_india_edition(settings.product_edition):
+        currency = effective_tenant_currency_code(
+            tenant.currency_code, settings.product_edition
+        )
+    elif tenant.currency_code and isinstance(tenant.currency_code, str):
         currency = tenant.currency_code.strip().upper()
     else:
         c = _get_stripe_currency_code(tenant.currency) or settings.stripe_currency
-        if c:
-            currency = c.upper()
+        currency = c.upper() if c else "EUR"
 
     redirect_url = None
     cancel_url = None

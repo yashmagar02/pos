@@ -25,6 +25,7 @@ from .onboarding import assign_maps_url
 from .rate_limits import limiter
 from .saas_billing import initial_status_for_new_tenant
 from .settings import settings
+from .tenant_currency import new_tenant_currency_fields
 from .tenant_ui_modules import new_tenant_ui_modules_stored
 
 logger = logging.getLogger(__name__)
@@ -131,6 +132,7 @@ def _create_owner_tenant(
             name=tenant_name,
             ui_modules=new_tenant_ui_modules_stored(),
             saas_subscription_status=initial_status_for_new_tenant(),
+            **new_tenant_currency_fields(settings.product_edition),
         )
         session.add(tenant)
         session.commit()

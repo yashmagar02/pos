@@ -20,6 +20,8 @@ from urllib.parse import quote
 from typing import TYPE_CHECKING
 
 from .messages import get_message
+from .settings import settings
+from .tenant_currency import effective_tenant_currency_code
 
 if TYPE_CHECKING:
     from .models import Tenant
@@ -105,7 +107,7 @@ def default_confirmation_body_template(lang: str = "en") -> str:
 def _format_money_line(cents: int | None, currency_code: str | None, lang: str = "en") -> str:
     if cents is None or cents <= 0:
         return ""
-    code = (currency_code or "EUR").strip().upper()
+    code = effective_tenant_currency_code(currency_code, settings.product_edition)
     amount = cents / 100.0
     amount_s = f"{amount:.2f}"
     return get_message("email_reservation_prepayment_amount", lang, amount=amount_s, currency=code)

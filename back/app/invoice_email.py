@@ -23,6 +23,8 @@ from .order_payment_service import (
     order_subtotal_cents,
 )
 from .print_service import precuenta_disclaimer_enabled, precuenta_disclaimer_text
+from .settings import settings
+from .tenant_currency import effective_tenant_currency_code
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +55,9 @@ def build_order_invoice_html(
 ) -> tuple[str, str, str]:
     """Return (subject, html_content, text_content) for the invoice email."""
     business = (tenant.name or "Satisfecho").strip() or "Satisfecho"
-    currency = (getattr(tenant, "currency_code", None) or "EUR").strip() or "EUR"
+    currency = effective_tenant_currency_code(
+        getattr(tenant, "currency_code", None), settings.product_edition
+    )
     order_id = order.id or 0
     subject = f"{business}: Invoice / Factura #{order_id}"
 

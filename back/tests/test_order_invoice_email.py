@@ -7,6 +7,7 @@ from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 from pg_client_mixin import PgClientTestCase
+from sqlmodel import select
 
 from app import models, security
 
@@ -124,6 +125,33 @@ class TestOrderInvoiceEmail(PgClientTestCase):
         self.session.refresh(order)
         self.assertIsNotNone(order.invoice_email_sent_at)
         self.assertEqual(order.invoice_email, "ralf.roeber@amvara.de")
+
+    @patch("app.main.settings.product_edition", "india")
+    @patch("app.invoice_email.send_order_invoice_email", new_callable=AsyncMock)
+    def test_india_invoice_email_uses_inr_without_changing_minor_units(
+        self, mock_send: AsyncMock
+    ):
+        mock_send.return_value = True
+        tenant = self.session.get(models.Tenant, self.tenant_id)
+        tenant.currency_code = "EUR"
+        self.session.add(tenant)
+        self.session.commit()
+
+        response = self.client.post(
+            f"/orders/{self.order_id}/invoice-email",
+            headers=_bearer_headers(self.owner),
+            json={"to_email": "ralf.roeber@amvara.de"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        html_content = mock_send.await_args.kwargs["html_content"]
+        text_content = mock_send.await_args.kwargs["text_content"]
+        self.assertIn("Total (INR)", html_content)
+        self.assertIn("Total (INR)", text_content)
+        item = self.session.exec(
+            select(models.OrderItem).where(models.OrderItem.order_id == self.order_id)
+        ).one()
+        self.assertEqual(item.price_cents, 250)
+        self.assertEqual(item.tax_amount_cents, 45)
 
     @patch("app.invoice_email.send_order_invoice_email", new_callable=AsyncMock)
     def test_resend_sets_already_sent_hint(self, mock_send: AsyncMock):
