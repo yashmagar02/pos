@@ -22,6 +22,9 @@ services:
       - ./back/uploads:/app/uploads
       - ./config.env:/app/config.env:ro
       - ./CHANGELOG.md:/app/CHANGELOG.md:ro
+      # Keep the read-only view of the host backup root; without it
+      # /system/capabilities cannot report the real backup state.
+      - ./backups:/backups:ro
     environment:
       - PRODUCTION=true
       - PRODUCT_EDITION=india
