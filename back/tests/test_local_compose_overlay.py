@@ -39,7 +39,7 @@ def _render_local_compose() -> dict | None:
         text=True,
     )
     if result.returncode != 0:
-        return None
+        pytest.fail(f"docker compose config failed: {result.stderr.strip()}")
     return json.loads(result.stdout)
 
 
