@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M10.2a.2 - refuse to start a backup that cannot fit or is not safe to write.
+# M10.2a.3 - refuse to start a backup that cannot fit or is not safe to write.
 #
 # Runs before the lock, before pg_dump and before any staging file is created.
 # Read-only against the database: the only Docker call is pg_database_size().
@@ -25,10 +25,14 @@
 # availability fails closed.
 #
 # A second mode re-checks capacity after capture: `--stage-check <payload>`
-# measures the payload that really exists and requires room for the plaintext
-# tar and the ciphertext on top of it. create.sh runs it after extracting the
-# uploads, so uploads that grew since the preflight cannot silently invalidate
-# the estimate.
+# measures the staged payload's tar stream with the same tar binary, options
+# and member list as backup-create.sh (tar headers and padding make the archive
+# larger than the extracted payload on disk), requires room for the plaintext
+# tar and the ciphertext on top of it, and re-checks free inodes for the archive
+# and configuration files still to be created. create.sh runs it after
+# extracting the uploads, so uploads that grew or changed shape since the
+# preflight cannot silently invalidate the estimate. Unknown capacity or inodes
+# still refuse.
 #
 # Env:
 #   BACKUP_ROOT            backup root (default <repo>/backups)
@@ -63,6 +67,7 @@ CONFIG_ALLOWANCE=2097152   # 2 MiB: manifest, sidecar, checksums, config copies,
 DUMP_MARGIN_PCT=25         # pg_database_size margin for dump headers/poor compression
 PEAK_FACTOR=3              # payload + plaintext tar + ciphertext coexist
 INODE_ALLOWANCE=16         # staging dir, lock dir, 5 published files, config staging
+STAGE_INODE_ALLOWANCE=16   # payload tar, ciphertext, checksums, config dir/env/tar/enc, sidecar
 
 MODE="full"
 PAYLOAD_DIR=""
@@ -146,18 +151,33 @@ if [[ "$MODE" == "stage" ]]; then
         || refuse_after_capture "cannot determine staged payload size: $PAYLOAD_DIR"
     [[ "$PAYLOAD_BYTES" =~ ^[0-9]+$ ]] \
         || refuse_after_capture "unexpected staged payload size: refusing to guess"
+    # Same binary, options and member list as backup-create.sh step 4: tar
+    # headers and padding make the archive larger than the extracted payload.
+    STAGED_TAR_BYTES="$(tar -C "$PAYLOAD_DIR" -cf - pg_dump.custom uploads MANIFEST.json 2>/dev/null | wc -c)" \
+        || refuse_after_capture "cannot measure the staged payload archive: $PAYLOAD_DIR"
+    STAGED_TAR_BYTES="$(printf '%s' "$STAGED_TAR_BYTES" | tr -d '[:space:]')"
+    [[ "$STAGED_TAR_BYTES" =~ ^[0-9]+$ && "$STAGED_TAR_BYTES" -gt 0 ]] \
+        || refuse_after_capture "cannot measure the staged payload archive: $PAYLOAD_DIR"
     FREE_STAGE="$(free_bytes "$STAGE_DIR")" \
         || refuse_after_capture "cannot determine free space for staging: $STAGE_DIR"
+    INODES_FREE="$(free_inodes "$STAGE_DIR")" \
+        || refuse_after_capture "cannot determine free inodes after capture (filesystem does not report them): $STAGE_DIR"
     NEED=$(( PEAK_FACTOR - 1 ))
-    REMAINING=$(( (NEED * PAYLOAD_BYTES) + CONFIG_ALLOWANCE ))
+    REMAINING=$(( NEED * STAGED_TAR_BYTES + CONFIG_ALLOWANCE ))
     USABLE=$(( FREE_STAGE - RESERVE ))
-    echo "preflight: staged payload   ${PAYLOAD_BYTES} B"
+    echo "preflight: staged payload   ${PAYLOAD_BYTES} B on disk"
+    echo "preflight: staged archive   ${STAGED_TAR_BYTES} B"
     echo "preflight: remaining need   ${REMAINING} B (plaintext tar + ciphertext)"
     echo "preflight: available        ${FREE_STAGE} B"
+    echo "preflight: inodes           ${INODES_FREE} free, ${STAGE_INODE_ALLOWANCE} needed"
     echo "preflight: reserve          ${RESERVE} B ($RESERVE_SOURCE)"
     if [[ "$USABLE" -lt "$REMAINING" ]]; then
         echo "preflight: safe             no"
         refuse_after_capture "staged payload no longer fits: needs ${REMAINING} B more, usable ${USABLE} B"
+    fi
+    if [[ "$INODES_FREE" -lt "$STAGE_INODE_ALLOWANCE" ]]; then
+        echo "preflight: safe             no"
+        refuse_after_capture "insufficient free inodes after capture on $STAGE_DIR: need ${STAGE_INODE_ALLOWANCE}, free ${INODES_FREE}"
     fi
     echo "preflight: safe             yes"
     echo "preflight: OK"

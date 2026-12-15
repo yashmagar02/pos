@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -50,7 +51,11 @@ case "$*" in
   *psql*schema_version*)   printf '%s\\n' "${STUB_SCHEMA_VERSION:-20261210120000}"; exit 0 ;;
   *pg_database_size*)      [ "${STUB_DB_SIZE_EXIT:-0}" -eq 0 ] || exit 1
                            printf '%s\\n' "${STUB_DB_BYTES:-1048576}"; exit 0 ;;
-  *"-C /app"*)             tar -C "$STUB_UPLOADS_PARENT" -cf - uploads; exit 0 ;;
+  *"-C /app"*)
+    if [ -n "${STUB_UPLOADS_MUTATE:-}" ]; then
+      "$STUB_UPLOADS_MUTATE" "$STUB_UPLOADS_PARENT/uploads" || exit 98
+    fi
+    tar -C "$STUB_UPLOADS_PARENT" -cf - uploads; exit 0 ;;
 esac
 echo "docker stub: unhandled: $*" >&2
 exit 99
@@ -1749,3 +1754,327 @@ def test_create_write_failure_publishes_nothing_and_keeps_the_verified_set(works
     assert not list(workspace.root.glob(".staging-*"))
     assert _archives(workspace.root) == [seeded]
     assert {path.name: path.read_bytes() for path in daily.iterdir()} == before
+
+
+# ---------------------------------------------------------------------------
+# M10.2a.3 post-capture tar-stream and inode revalidation
+# ---------------------------------------------------------------------------
+
+TarStub = """#!/usr/bin/env bash
+case "$*" in
+  *pg_dump.custom*) echo "tar: simulated staged tar failure" >&2; exit 2 ;;
+  *) exec /usr/bin/tar "$@" ;;
+esac
+"""
+
+DF_LIMIT_AFTER_PREFLIGHT_STUB = """#!/usr/bin/env bash
+case "$*" in
+  *-Pi*)
+    echo "Filesystem Inodes IUsed IFree IUse% Mounted on"
+    echo "/dev/x 1000000 0 1000000 1% /"
+    exit 0 ;;
+esac
+n=0
+if [ -f "$DF_COUNTER" ]; then n="$(cat "$DF_COUNTER")"; fi
+n=$(( n + 1 ))
+printf '%s\\n' "$n" > "$DF_COUNTER"
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+if [ "$n" -le 2 ]; then
+    echo "/dev/x 1048576 0 1048575 0% /"
+else
+    echo "/dev/x 1048576 0 ${DF_LIMIT_BLOCKS} 0% /"
+fi
+"""
+
+DF_AFTER_PREFLIGHT_INODES_STUB = """#!/usr/bin/env bash
+case "$*" in
+  *-Pi*)
+    n=0
+    if [ -f "$DF_COUNTER" ]; then n="$(cat "$DF_COUNTER")"; fi
+    n=$(( n + 1 ))
+    printf '%s\\n' "$n" > "$DF_COUNTER"
+    echo "Filesystem Inodes IUsed IFree IUse% Mounted on"
+    if [ "$n" -le 1 ]; then
+        echo "/dev/x 1000000 0 1000000 1% /"
+    else
+        echo "/dev/x 1000000 0 ${DF_INODE_VALUE} 1% /"
+    fi
+    exit 0 ;;
+  *) exec /usr/bin/df "$@" ;;
+esac
+"""
+
+GROW_UPLOADS_SCRIPT = """#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1]) / "grown"
+root.mkdir(parents=True, exist_ok=True)
+data = b"x" * 4096
+for index in range(int(os.environ["STUB_GROW_FILES"])):
+    (root / f"g{index:04d}.bin").write_bytes(data)
+"""
+
+
+def _df_script(*, available: int | None = None, inodes: int | str | None = None) -> str:
+    lines = ["#!/usr/bin/env bash", 'case "$*" in']
+    if available is not None:
+        assert available % 1024 == 0
+        lines += [
+            '  *-Pk*) echo "Filesystem 1024-blocks Used Available Capacity Mounted on"',
+            f'         echo "/dev/x 99999999 0 {available // 1024} 0% /" ;;',
+        ]
+    if inodes is not None:
+        lines += [
+            '  *-Pi*) echo "Filesystem Inodes IUsed IFree IUse% Mounted on"',
+            f'         echo "/dev/x 100000 0 {inodes} 1% /" ;;',
+        ]
+    lines += ['  *) exec /usr/bin/df "$@" ;;', "esac"]
+    return "\n".join(lines) + "\n"
+
+
+def _staged_payload(tmp_path: Path) -> Path:
+    payload = tmp_path / "payload"
+    (payload / "uploads" / "1").mkdir(parents=True)
+    (payload / "pg_dump.custom").write_bytes(b"PGDMP" + b"d" * 512)
+    (payload / "uploads" / "1" / "a.bin").write_bytes(b"image")
+    (payload / "MANIFEST.json").write_text('{"backup_version": 2}\n', encoding="utf-8")
+    return payload
+
+
+def _stage_check(workspace, payload: Path, **overrides):
+    env = dict(workspace.env)
+    env.update(overrides)
+    return _run(
+        REPO / "scripts" / "backup-preflight.sh",
+        "--stage-check",
+        str(payload),
+        env=env,
+        cwd=workspace.tmp,
+    )
+
+
+def _staged_tar(payload: Path) -> int:
+    done = subprocess.run(
+        [
+            "tar",
+            "-C",
+            str(payload),
+            "-cf",
+            "-",
+            "pg_dump.custom",
+            "uploads",
+            "MANIFEST.json",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    return len(done.stdout)
+
+
+def _stage_value(stdout: str, label: str) -> int:
+    matches = re.findall(rf"^preflight: {re.escape(label)}\s+(\d+)", stdout, re.M)
+    if not matches:
+        raise AssertionError(f"no preflight {label!r} line in output:\n{stdout}")
+    return int(matches[-1])
+
+
+def _block_aligned_tree(payload: Path, count: int = 2000) -> Path:
+    folder = payload / "uploads" / "blocks"
+    folder.mkdir()
+    data = b"x" * 4096
+    for index in range(count):
+        (folder / f"b{index:04d}.bin").write_bytes(data)
+    return folder
+
+
+def test_stage_check_measures_tar_stream_not_du_for_block_aligned_files(workspace) -> None:
+    payload = _staged_payload(workspace.tmp)
+    _block_aligned_tree(payload)
+    du = _disk_bytes(payload)
+    tar = _staged_tar(payload)
+    assert tar > du  # 512-byte headers per file exceed du's block usage
+    _stub(workspace.tmp / "bin" / "df", _df_script(available=1 << 30, inodes=1_000_000))
+    result = _stage_check(workspace, payload)
+    assert result.returncode == 0, result.stderr
+    assert _stage_value(result.stdout, "staged payload") == du
+    assert _stage_value(result.stdout, "staged archive") == tar
+    assert _stage_value(result.stdout, "remaining need") == 2 * tar + (2 << 20)
+    assert _stage_value(result.stdout, "remaining need") != 2 * du + (2 << 20)
+
+
+def test_stage_check_refuses_boundary_where_old_du_formula_would_pass(workspace) -> None:
+    payload = _staged_payload(workspace.tmp)
+    _block_aligned_tree(payload)
+    du = _disk_bytes(payload)
+    tar = _staged_tar(payload)
+    old_need = 2 * du + (2 << 20)
+    new_need = 2 * tar + (2 << 20)
+    assert old_need < new_need
+    available = ((old_need + new_need) // 2 // 1024) * 1024
+    assert old_need <= available < new_need
+    _stub(
+        workspace.tmp / "bin" / "df",
+        _df_script(available=available, inodes=1_000_000),
+    )
+    result = _stage_check(workspace, payload)
+    assert result.returncode != 0
+    assert "staged payload no longer fits" in result.stderr
+    assert _stage_value(result.stdout, "remaining need") == new_need
+    assert _stage_value(result.stdout, "available") == available
+    assert (payload / "pg_dump.custom").is_file()
+    assert _staged_tar(payload) == tar
+
+
+def test_stage_check_fails_closed_when_staged_tar_measurement_fails(workspace) -> None:
+    payload = _staged_payload(workspace.tmp)
+    _stub(workspace.tmp / "bin" / "df", _df_script(available=1 << 30, inodes=1_000_000))
+    _stub(workspace.tmp / "bin" / "tar", "#!/usr/bin/env bash\nexit 2\n")
+    result = _stage_check(workspace, payload)
+    assert result.returncode != 0
+    assert "cannot measure the staged payload archive" in result.stderr
+    assert (payload / "pg_dump.custom").is_file()
+
+
+def test_stage_check_fails_closed_when_staged_tar_measurement_is_empty(workspace) -> None:
+    payload = _staged_payload(workspace.tmp)
+    _stub(workspace.tmp / "bin" / "df", _df_script(available=1 << 30, inodes=1_000_000))
+    _stub(workspace.tmp / "bin" / "tar", "#!/usr/bin/env bash\nexit 0\n")
+    result = _stage_check(workspace, payload)
+    assert result.returncode != 0
+    assert "cannot measure the staged payload archive" in result.stderr
+
+
+def test_stage_check_fails_closed_when_staged_tar_size_is_not_numeric(workspace) -> None:
+    payload = _staged_payload(workspace.tmp)
+    _stub(workspace.tmp / "bin" / "df", _df_script(available=1 << 30, inodes=1_000_000))
+    _stub(
+        workspace.tmp / "bin" / "wc",
+        "#!/usr/bin/env bash\ncat >/dev/null\necho not-a-number\nexit 0\n",
+    )
+    result = _stage_check(workspace, payload)
+    assert result.returncode != 0
+    assert "cannot measure the staged payload archive" in result.stderr
+
+
+def test_stage_check_succeeds_with_sufficient_bytes_and_inodes(workspace) -> None:
+    payload = _staged_payload(workspace.tmp)
+    (payload / "uploads" / "extra.bin").write_bytes(b"e" * (1 << 20))
+    du = _disk_bytes(payload)
+    tar = _staged_tar(payload)
+    available = 1 << 30
+    _stub(workspace.tmp / "bin" / "df", _df_script(available=available, inodes=16))
+    result = _stage_check(workspace, payload)
+    assert result.returncode == 0, result.stderr
+    assert _stage_value(result.stdout, "staged payload") == du
+    assert _stage_value(result.stdout, "staged archive") == tar
+    assert _stage_value(result.stdout, "remaining need") == 2 * tar + (2 << 20)
+    assert _stage_value(result.stdout, "available") == available
+    assert _stage_value(result.stdout, "inodes") == 16
+    assert "preflight: inodes           16 free, 16 needed" in result.stdout
+    assert "preflight: safe             yes" in result.stdout
+    assert "preflight: OK" in result.stdout
+    assert (payload / "pg_dump.custom").is_file()
+
+
+def test_create_stage_check_detects_real_uploads_growth_from_docker_capture(workspace) -> None:
+    daily = workspace.root / "daily"
+    seeded = _write_complete_set(daily, "pos-backup-testhost-20240101T000000Z")
+    before = {path.name: path.read_bytes() for path in daily.iterdir()}
+    uploads = Path(workspace.env["BACKUP_UPLOADS_DIR"])
+    mutator = workspace.tmp / "grow_uploads.py"
+    mutator.write_text(GROW_UPLOADS_SCRIPT, encoding="utf-8")
+    mutator.chmod(0o755)
+    env = dict(workspace.env)
+    env["STUB_UPLOADS_MUTATE"] = str(mutator)
+    env["STUB_GROW_FILES"] = "3000"
+    env["DF_COUNTER"] = str(workspace.tmp / "df-count.txt")
+    env["DF_LIMIT_BLOCKS"] = str(27 * 1024)
+    _stub(workspace.tmp / "bin" / "df", DF_LIMIT_AFTER_PREFLIGHT_STUB)
+    result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+    assert result.returncode != 0
+    assert "staged payload no longer fits" in result.stderr
+    assert "outgrew the estimate" in result.stderr
+    # The Docker/tar fixture mutated the real uploads tree before the copy.
+    grown = uploads / "grown"
+    assert len(list(grown.glob("*.bin"))) == 3000
+    staged_du = _stage_value(result.stdout, "staged payload")
+    staged_tar = _stage_value(result.stdout, "staged archive")
+    available = _stage_value(result.stdout, "available")
+    assert available == 27 * 1024 * 1024
+    assert 2 * staged_du + (2 << 20) <= available < 2 * staged_tar + (2 << 20)
+    assert not (workspace.root / ".lock").exists()
+    assert not list(workspace.root.glob(".staging-*"))
+    assert _archives(workspace.root) == [seeded]
+    assert {path.name: path.read_bytes() for path in daily.iterdir()} == before
+
+
+def test_create_refuses_when_staged_payload_tar_measurement_fails(workspace) -> None:
+    daily = workspace.root / "daily"
+    seeded = _write_complete_set(daily, "pos-backup-testhost-20240101T000000Z")
+    before = {path.name: path.read_bytes() for path in daily.iterdir()}
+    _stub(workspace.tmp / "bin" / "tar", TarStub)
+    result = _create(workspace)
+    assert result.returncode != 0
+    assert "cannot measure the staged payload archive" in result.stderr
+    assert "backup preflight refused after capture" in result.stderr
+    assert not (workspace.root / ".lock").exists()
+    assert not list(workspace.root.glob(".staging-*"))
+    assert _archives(workspace.root) == [seeded]
+    assert {path.name: path.read_bytes() for path in daily.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    ("inode_value", "expected"),
+    [
+        ("15", "insufficient free inodes after capture"),
+        ("-", "cannot determine free inodes after capture"),
+    ],
+)
+def test_create_refuses_after_capture_when_inodes_are_low_or_unknown(
+    workspace, inode_value: str, expected: str
+) -> None:
+    daily = workspace.root / "daily"
+    seeded = _write_complete_set(daily, "pos-backup-testhost-20240101T000000Z")
+    before = {path.name: path.read_bytes() for path in daily.iterdir()}
+    env = dict(workspace.env)
+    env["DF_COUNTER"] = str(workspace.tmp / "df-count.txt")
+    env["DF_INODE_VALUE"] = inode_value
+    _stub(workspace.tmp / "bin" / "df", DF_AFTER_PREFLIGHT_INODES_STUB)
+    result = _run(REPO / "scripts" / "backup-create.sh", env=env, cwd=workspace.tmp)
+    assert result.returncode != 0
+    assert expected in result.stderr
+    assert "backup preflight refused after capture" in result.stderr
+    assert not (workspace.root / ".lock").exists()
+    assert not list(workspace.root.glob(".staging-*"))
+    assert _archives(workspace.root) == [seeded]
+    assert {path.name: path.read_bytes() for path in daily.iterdir()} == before
+
+
+def test_successful_backup_publishes_and_verifies_all_five_artifacts(workspace) -> None:
+    result = _create(workspace)
+    assert result.returncode == 0, result.stderr
+    assert "preflight: staged archive" in result.stdout
+    archives = _archives(workspace.root)
+    assert len(archives) == 1
+    archive = archives[0]
+    prefix = archive.name[: -len(".tar.enc")]
+    daily = archive.parent
+    expected = sorted(
+        [
+            f"{prefix}.tar.enc",
+            f"{prefix}.tar.enc.sha256",
+            f"{prefix}.config.enc",
+            f"{prefix}.config.enc.sha256",
+            f"{prefix}.manifest.json",
+        ]
+    )
+    assert sorted(path.name for path in daily.iterdir()) == expected
+    for name in expected:
+        assert (daily / name).stat().st_size > 0
+    normal = _verify(workspace, str(archive))
+    assert normal.returncode == 0, normal.stdout + normal.stderr
+    full = _verify(workspace, "--full", str(archive))
+    assert full.returncode == 0, full.stdout + full.stderr
+    assert "VERIFICATION PASSED" in normal.stdout
