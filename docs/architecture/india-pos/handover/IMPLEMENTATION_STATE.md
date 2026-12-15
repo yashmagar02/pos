@@ -22,7 +22,7 @@
 
 The only India development branch found was `india-pos-development`; there was no local or advertised origin branch named `development`. To preserve the specific audited context, the handover task remained on `india-pos-development`. Before writing these files, `git fetch origin` and `git pull --rebase --autostash origin india-pos-development` completed with “Already up to date.” No branch switch or history rewrite occurred.
 
-Current handover-document changes are expected to appear as uncommitted/new files until reviewed and committed. Re-run `git status --short --branch` after this handover operation to establish final state.
+The five handover documents were added in documentation-only commit `1611f8407`. No application, configuration, migration, or data files were changed. The final branch status and exact current `HEAD` are recorded in the completion response; re-check with Git before the next implementation task.
 
 ## Recent commits at the audit point
 
@@ -68,4 +68,4 @@ Current handover-document changes are expected to appear as uncommitted/new file
 
 ## Post-handover Git status
 
-At the audit snapshot the worktree was clean. This handover task adds exactly the five Markdown files in this directory; no application, configuration, migration, or data files are changed. Check `git status --short --branch` after handover creation/commit for the final state. The completion response records whether the handover files were committed and the resulting status; re-check before the next implementation task.
+At the audit snapshot the worktree was clean. This handover task committed exactly the five Markdown files in this directory; no application, configuration, migration, or data files were changed. Re-check `git status --short --branch` before the next implementation task. The completion response records the exact final `HEAD`, ahead/behind state, and whether anything was pushed.
