@@ -168,8 +168,9 @@ File modes cannot be demonstrated on Windows/NTFS: the drill prints
 `NOT Linux ... file-mode acceptance is not demonstrated by this run` and does not
 claim otherwise.
 
-On Linux the drill checks and fails on: backup root `0700`, every archive,
-sidecar and config artifact `0600`, scratch work dir `0700`.
+On Linux the drill checks and fails on: backup root and tier directories `2750`
+(operator-owned, setgid, backend group read-only), every archive, sidecar and
+config artifact `0640`, scratch work dir `0700`.
 
 To produce permission evidence where the drill host is not Linux, run the real
 creation path inside a Linux container on a Docker volume. Stub `docker` and
@@ -191,7 +192,7 @@ docker run --rm -u 65534:65534 -v pos-linuxpermissions:/backups \
 docker volume rm pos-linuxpermissions
 ```
 
-Expected: root and `daily/` `700`, all five artifacts `600`, and the uid-65534
+Expected: root and `daily/` `2750`, all five artifacts `0640`, and the uid-65534
 read attempt denied. The measured result is in `M10_DRILL_REPORT.md` §6.
 
 Operator key: keep it outside the repository and off the backup server; losing it
@@ -229,7 +230,7 @@ Uploads:            <n> files / <bytes> bytes; referenced-present=...; HTTP 200 
 Config:             config.env present, plaintext not in backup root, integrations disabled
 Startup:            /health 200, /health/db 200, schema unchanged
 Financial:          <day> ledger=<n> cents, /reports/sales=<n> cents -> PASS/PENDING (reason)
-Permissions:        Linux: root 700, artifacts 600 (stat attached) / not demonstrated (Windows)
+Permissions:        Linux: root 2750, artifacts 0640 (stat attached) / not demonstrated (Windows)
 Timings:            preflight / decrypt / db-restore / uploads / config / startup / total
 Cleanup:            containers, network, volume, plaintext removed; source sha unchanged
 Limitations / risks:

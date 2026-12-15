@@ -1,9 +1,12 @@
 # India POS - Local LAN Deployment Runbook
 
 **Status:** M7b hardening implemented. Windows 11 acceptance executed (see
-`docs/architecture/india-pos/WINDOWS_ACCEPTANCE_TEST_REPORT.md`); clean-Ubuntu and
-separate-physical-LAN-client runs are still **not** performed (labels in
-`M7B_ACCEPTANCE_TEST_REPORT.md`).
+`docs/architecture/india-pos/WINDOWS_ACCEPTANCE_TEST_REPORT.md`). The Ubuntu
+24.04 clean-host and separate-physical-LAN-client phases are **blocked**: no
+genuine Ubuntu 24.04 host/VM and no second physical device are available in the
+development environment. The completed matrix, reproducible runbook and exact
+blocker are in `docs/architecture/india-pos/M7B_UBUNTU_ACCEPTANCE_REPORT.md`;
+the earlier audit remains in `M7B_ACCEPTANCE_TEST_REPORT.md`.
 **Branch:** `india-pos-development`.
 **Target:** one restaurant, one server on the restaurant LAN. Supported server OS:
 Ubuntu 24.04 LTS (`install-local.sh`), or Windows 10/11 with Docker Desktop
@@ -61,7 +64,7 @@ when missing. It must run as root.
 ## 3. Fresh installation (the only supported procedure)
 
 ```bash
-sudo apt update && sudo apt install -y git
+sudo apt update && sudo apt install -y git openssl
 git clone https://github.com/yashmagar02/pos.git /opt/pos
 cd /opt/pos
 
@@ -69,6 +72,11 @@ cd /opt/pos
 # POS_INSTALL_REF=v1.0.0-india sudo -E ./install-local.sh
 sudo ./install-local.sh
 ```
+
+The installer installs Docker Engine, Compose v2, `mkcert`, `age`, `curl`, and
+`python3` when missing. `openssl` (used to validate the certificate/key pair and
+SANs) is expected to be present; the `apt install` above makes that explicit for
+minimal Ubuntu images.
 
 The installer performs, in order:
 
@@ -87,8 +95,12 @@ The installer performs, in order:
    The mkcert root CA is copied to `certs/rootCA.pem` for terminal trust.
 5. Image build.
 6. `db` + `redis` start, wait for PostgreSQL readiness, `python -m app.migrate`.
-7. Full stack start and health verification (API, frontend, database, TLS bundle,
-   print-agent container / heartbeat / printer reachability).
+7. Full stack start and health verification (API, frontend, database). The TLS
+   bundle, certificate/key match and HAProxy configuration are validated in step
+   4 before startup. `./health-check-local.sh` additionally checks Redis, port
+   exposure, the TLS bundle and - once `PRINT_AGENT_TOKEN` is configured - the
+   print-agent container, authenticated heartbeat and printer reachability. The
+   installer only warns when no print-agent token exists yet.
 
 If any critical verification fails, the installer exits non-zero.
 
@@ -144,10 +156,16 @@ Windows-specific behaviour:
 
 ### Post-install
 
+0. Configure SMTP in `config.env` (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`,
+   `SMTP_PASSWORD`, `EMAIL_FROM`) and restart `back` **before** registration.
+   Owner signup sends a 6-digit code by email; with SMTP unset the code is not
+   delivered and the owner cannot complete login. Use a real mailbox, never an
+   `example.com` address.
 1. Point `pos.local` at the server LAN IP in the router DNS (or `/etc/hosts` on
    each terminal).
 2. Install `certs/rootCA.pem` as a trusted root CA on every terminal (section 5).
-3. Open `https://pos.local/register` and create the first owner account.
+3. Open `https://pos.local/register`, create the first owner account, and enter
+   the 6-digit code from the signup email.
 4. Settings -> Printing -> Create Agent; paste the token into `config.env`
    (`sudoedit config.env`), then `./start-local.sh`.
 5. Settings -> Printing -> set printer IPs and run Test Receipt / Test Kitchen.
@@ -171,6 +189,8 @@ that ID.
 | `CORS_ORIGINS` | yes | exact origins, default `https://pos.local,https://localhost,https://127.0.0.1` |
 | `API_URL`, `WS_URL` | yes | `/api`, `/ws` (relative through HAProxy) |
 | `DOCKER_UID`, `DOCKER_GID` | yes | container user ID for file ownership |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` | before first owner registration | owner signup 6-digit verification code; use a real mailbox |
+| `EMAIL_FROM` | before first owner registration | sender address on a real mailbox |
 | `PRINT_AGENT_TOKEN` | after setup | from Settings -> Printing |
 | `KITCHEN_PRINTER_HOST`, `RECEIPT_PRINTER_HOST`, `BAR_PRINTER_HOST` | after setup | printer LAN IPs |
 | `AGE_PUBLIC_KEY` | yes (before any update/deploy) | age public key for the encrypted backup set; without it backup creation fails closed |
@@ -262,17 +282,25 @@ The failure paths are exercised without Docker by
 
 ### Restore drill (manual, required before go-live)
 
+A verified backup is not a restore. Restore the canonical five-artifact set
+(payload, payload checksum, encrypted config, config checksum, manifest) with the
+isolated drill. It uses a separate PostgreSQL 18 container and disposable volume,
+scratch uploads, the commit recorded in the manifest, and compares counts,
+sequences, uploads and a closed-day financial total:
+
 ```bash
-# On the server, with the offsite private key mounted/copied temporarily:
-age -d -i /path/offsite-age-key.txt backups/pos_pre_update_....sql.age \
-  | docker compose --env-file config.env -f docker-compose.yml -f docker-compose.local.yml \
-      exec -T db psql -U "$(sed -n 's/^POSTGRES_USER=//p' config.env)" \
-                      -d "$(sed -n 's/^POSTGRES_DB=//p' config.env)"
+export BACKUP_AGE_IDENTITY_FILE=/path/off/server/age-identity.txt
+export DRILL_LOGIN_EMAIL='<owner account with report access>'
+export DRILL_LOGIN_PASSWORD='<its password>'
+./scripts/backup-restore-drill.sh --root backups --archive latest
 ```
 
-The decryption key must stay offsite; the public key in `config.env` cannot
-decrypt. A successful backup file is not evidence of a successful restore - run
-this drill on a copy before trusting backups.
+`scripts/backup-verify.sh --full` proves the archive is intact and the dump is
+readable; it is not a restore. Keep the age private key off this server and
+outside the repository; `AGE_PUBLIC_KEY` in `config.env` cannot decrypt. The
+complete procedure, failure handling and evidence template are in
+`docs/architecture/india-pos/M10_RESTORE_RUNBOOK.md`. Do not install or enable
+`pos-backup.timer` until M10-01 (RPO) and M10-04 (retention) are approved.
 
 Availability: current RPO is the last manual/update backup. **Point-in-time
 recovery (WAL-G/PITR) is not implemented and is not claimed.**
@@ -362,10 +390,11 @@ real UPS.
 - **Offline/WAN-down operation:** core billing uses the local server, but no
   WAN-disabled end-to-end test has been run. External calls (SMTP, online payments,
   updates) remain external. Do not claim verified offline capability.
-- **Clean Ubuntu install:** not yet executed; Docker was unavailable on the
-  development host used for M7b.
-- **Separate LAN client:** not yet executed; no second physical device or trust
-  store was available.
+- **Clean Ubuntu 24.04 install:** **blocked** - no genuine Ubuntu 24.04 host or
+  VM with systemd and Docker Engine is available; Docker Desktop/WSL2 is not a
+  substitute. See `M7B_UBUNTU_ACCEPTANCE_REPORT.md`.
+- **Separate LAN client:** **blocked** - no second physical device or trust store
+  is available. A request with a `Host` header is not treated as LAN acceptance.
 - **PITR / WAL archiving:** not implemented.
 - **Razorpay / online payments:** not implemented.
 - **GST production activation:** blocked pending CA answers; nothing in this

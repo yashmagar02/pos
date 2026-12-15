@@ -302,6 +302,7 @@ Each requirement maps to a milestone in `IMPLEMENTATION_ROADMAP.md`. Each archit
 |------|-------|
 | Local deployment runbook | `LOCAL_DEPLOYMENT.md` |
 | Hardening corrections | `M7B_HARDENING_REPORT.md` |
-| Runtime acceptance status | `M7B_ACCEPTANCE_TEST_REPORT.md` |
+| Runtime acceptance status | `M7B_UBUNTU_ACCEPTANCE_REPORT.md` (matrix + Ubuntu runbook; earlier audit in `M7B_ACCEPTANCE_TEST_REPORT.md`) |
 | Pending production decisions | `PENDING_DECISIONS.md` |
 | Config generator test | `back/tests/test_local_config_generation.py` |
+| Local overlay backup-mount test | `back/tests/test_local_compose_overlay.py` |

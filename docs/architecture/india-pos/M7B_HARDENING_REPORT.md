@@ -4,7 +4,8 @@
 **Baseline:** M7a `5a37fc48c`
 **Scope:** correct M7a defects, safe update/rollback, environment and network
 correctness. Acceptance testing is reported separately in
-`M7B_ACCEPTANCE_TEST_REPORT.md`.
+`M7B_ACCEPTANCE_TEST_REPORT.md` (audit) and `M7B_UBUNTU_ACCEPTANCE_REPORT.md`
+(current matrix, Ubuntu runbook, blockers).
 
 ## Environment used for this work
 
